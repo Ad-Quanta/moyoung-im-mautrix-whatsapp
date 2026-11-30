@@ -135,7 +135,7 @@ func (m *Manager) dial(s *session, run *connection) {
 	})
 	// 每次连接只注册一个运行时事件处理器，配对 socket 不参与这里的消息消费。
 	run.handlerID = client.AddEventHandlerWithSuccessStatus(func(raw any) bool {
-		return s.handleEvent(log.WithContext(run.ctx), run, client, raw)
+		return s.handleEvent(m, log.WithContext(run.ctx), run, client, raw)
 	})
 	run.client.Store(client)
 	if err = client.ConnectContext(run.ctx); err != nil && run.ctx.Err() == nil {
@@ -163,7 +163,7 @@ func (m *Manager) newClient(ctx context.Context, log zerolog.Logger, device *sto
 	return client
 }
 
-func (s *session) handleEvent(ctx context.Context, run *connection, client *whatsmeow.Client, raw any) bool {
+func (s *session) handleEvent(m *Manager, ctx context.Context, run *connection, client *whatsmeow.Client, raw any) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -172,6 +172,14 @@ func (s *session) handleEvent(ctx context.Context, run *connection, client *what
 		lid := client.Store.GetLID().ToNonAD()
 		run.ownLID.Store(&lid)
 		s.setState(StateConnected, "")
+		// 连接成功后把本机 PushName 写入登录资料，供 whoami 返回账号名称。
+		if client.Store != nil {
+			m.syncAccountPushName(s, client.Store.PushName)
+		}
+	case *events.PushNameSetting:
+		if client.Store != nil {
+			m.syncAccountPushName(s, client.Store.PushName)
+		}
 	case *events.KeepAliveRestored, *events.OfflineSyncCompleted:
 		if client.IsLoggedIn() {
 			s.setState(StateConnected, "")
