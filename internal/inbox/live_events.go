@@ -177,6 +177,9 @@ func (wa *LiveEvents) Message(ctx context.Context, evt *events.Message, parsedMe
 			Str("message_id", evt.Info.ID).
 			Stringer("chat_jid", evt.Info.Chat).
 			Msg("Failed to push WhatsApp message to inbox")
+		// 返回 false：SynchronousAck 不会发送已收回执，WhatsApp 会重投。
+		// 若这里返回 true，部署窗口里 router 尚未监听或正在迁移时，消息被确认后永久丢失。
+		return false
 	}
 	return true
 }
@@ -211,6 +214,8 @@ func (wa *LiveEvents) Call(ctx context.Context, group, sender types.JID, id, cal
 	}
 	if err := push.PushMessage(ctx, payload); err != nil {
 		wa.log.Err(err).Str("call_id", id).Msg("Failed to push call event to inbox")
+		// 与消息相同：推送失败不确认，留给 WhatsApp 重投。
+		return false
 	}
 	return true
 }
