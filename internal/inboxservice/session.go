@@ -11,6 +11,7 @@ import (
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/inboxsession"
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -178,6 +179,12 @@ func (s *session) handleEvent(m *Manager, ctx context.Context, run *connection, 
 		}
 	case *events.PushNameSetting:
 		if client.Store != nil {
+			m.syncAccountPushName(s, client.Store.PushName)
+		}
+	case *events.AppStateSyncComplete:
+		// 新设备首次同步 critical_block 时，昵称已写入 Store.PushName，但不会派发 PushNameSetting。
+		// 只在这个集合完成后补写登录资料，避免 whoami 一直读不到 remote_profile.name。
+		if evt.Name == appstate.WAPatchCriticalBlock && client != nil && client.Store != nil {
 			m.syncAccountPushName(s, client.Store.PushName)
 		}
 	case *events.KeepAliveRestored, *events.OfflineSyncCompleted:
