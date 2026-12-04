@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/inboxsession"
 	"go.mau.fi/util/jsontime"
@@ -54,17 +55,6 @@ func (m *Manager) CompletePairing(ctx context.Context, owner string, pairing *in
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if previous != nil && previous.Owner != owner {
-		return Snapshot{}, inboxsession.ErrLoginOwned
-	}
-	// 未收尾的严格注销仍持有这一账号的设备代次，禁止覆盖它的登录记录。
-	stage, err := m.getAccountCleanupStage(ctx, id)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if stage != nil && stage.RemoteLogoutCompleted && !stage.CleanupCompleted {
-		return Snapshot{}, ErrCleanupPending
-	}
 	device, err := m.devices.GetDevice(ctx, success.ID)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("verify paired device: %w", err)
@@ -72,7 +62,24 @@ func (m *Manager) CompletePairing(ctx context.Context, owner string, pairing *in
 	if device == nil {
 		return Snapshot{}, errors.New("paired device is missing from storage")
 	}
-	record, err := pairedRecord(owner, success, previous)
+	var oldDeviceJID string
+	if previous != nil && previous.Owner != owner {
+		oldMetadata := inboxsession.UserLoginMetadata{}
+		if err = json.Unmarshal(previous.Metadata, &oldMetadata); err != nil {
+			return Snapshot{}, fmt.Errorf("decode previous login metadata: %w", err)
+		}
+		if oldMetadata.WADeviceID != 0 {
+			oldDeviceJID = inboxsession.DeviceJID(id, oldMetadata.WADeviceID).String()
+		}
+		if existing := m.get(id); existing != nil {
+			existing.stop()
+		}
+		if err = m.deleteLocalAccount(ctx, previous.Owner, id, oldDeviceJID); err != nil {
+			return Snapshot{}, fmt.Errorf("清理旧 WhatsApp 登录: %w", err)
+		}
+	}
+	// 新设备从空资料开始，旧设备的资料和历史数据不继承。
+	record, err := pairedRecord(owner, success, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -89,7 +96,34 @@ func (m *Manager) CompletePairing(ctx context.Context, owner string, pairing *in
 	m.sessions[id] = s
 	m.mu.Unlock()
 	m.connect(s)
+	if oldDeviceJID != "" {
+		go m.logoutPreviousDevice(id, oldDeviceJID)
+	}
 	return s.snapshot(), nil
+}
+
+func (m *Manager) logoutPreviousDevice(loginID, deviceJID string) {
+	ctx, cancel := context.WithTimeout(m.ctx, 60*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if current := m.get(loginID); current != nil {
+			if client := current.connectedClient(); client != nil {
+				if err := logoutWhatsAppDevice(ctx, client, deviceJID, false); err == nil {
+					return
+				} else {
+					m.log.Warn().Err(err).Str("login_id", loginID).Str("device_jid", deviceJID).Msg("旧 WhatsApp 设备注销重试失败")
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			m.log.Warn().Str("login_id", loginID).Str("device_jid", deviceJID).Msg("旧 WhatsApp 设备注销重试超时")
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func pairedRecord(owner string, success *events.PairSuccess, previous *inboxsession.LoginRecord) (*inboxsession.LoginRecord, error) {

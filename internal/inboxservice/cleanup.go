@@ -139,3 +139,21 @@ func (m *Manager) CleanupAccount(ctx context.Context, owner, id string) (*Cleanu
 	m.mu.Unlock()
 	return receipt, nil
 }
+
+// deleteLocalAccount 删除指定登录及其本地设备数据，不依赖 WhatsApp 连接状态。
+func (m *Manager) deleteLocalAccount(ctx context.Context, owner, id, deviceJID string) error {
+	return m.db.DoTxn(ctx, nil, func(tx context.Context) error {
+		if deviceJID != "" {
+			if _, err := m.db.Exec(tx, `DELETE FROM whatsmeow_device WHERE jid=$1`, deviceJID); err != nil {
+				return fmt.Errorf("delete WhatsApp device: %w", err)
+			}
+		}
+		if _, err := m.deleteAccountData(tx, id, owner, deviceJID); err != nil {
+			return err
+		}
+		if _, err := m.db.Exec(tx, `DELETE FROM whatsapp_account_cleanup WHERE bridge_id=$1 AND user_login_id=$2`, m.bridgeID, id); err != nil {
+			return fmt.Errorf("delete account cleanup stage: %w", err)
+		}
+		return nil
+	})
+}

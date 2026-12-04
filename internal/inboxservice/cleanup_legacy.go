@@ -22,6 +22,11 @@ type portalCleanupKey struct {
 }
 
 func logoutWhatsAppRemoteOnly(ctx context.Context, client *whatsmeow.Client, deviceJID string) error {
+	return logoutWhatsAppDevice(ctx, client, deviceJID, true)
+}
+
+// logoutWhatsAppDevice 从当前设备请求移除目标关联设备。
+func logoutWhatsAppDevice(ctx context.Context, client *whatsmeow.Client, deviceJID string, requireOwn bool) error {
 	if client == nil {
 		return whatsmeow.ErrClientIsNil
 	} else if client.MessengerConfig != nil {
@@ -32,7 +37,7 @@ func logoutWhatsAppRemoteOnly(ctx context.Context, client *whatsmeow.Client, dev
 		return fmt.Errorf("invalid WhatsApp device identity: %q", deviceJID)
 	}
 	ownID := client.DangerousInternals().GetOwnID()
-	if ownID.IsEmpty() || ownID != storedID {
+	if ownID.IsEmpty() || (requireOwn && ownID != storedID) {
 		return fmt.Errorf("connected WhatsApp identity does not match stored device identity")
 	}
 	_, err = client.DangerousInternals().SendIQ(ctx, whatsmeow.DangerousInfoQuery{
@@ -42,7 +47,7 @@ func logoutWhatsAppRemoteOnly(ctx context.Context, client *whatsmeow.Client, dev
 		Content: []waBinary.Node{{
 			Tag: "remove-companion-device",
 			Attrs: waBinary.Attrs{
-				"jid":    ownID,
+				"jid":    storedID,
 				"reason": "user_initiated",
 			},
 		}},

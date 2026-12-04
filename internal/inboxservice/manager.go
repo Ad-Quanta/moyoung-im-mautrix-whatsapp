@@ -174,41 +174,38 @@ func (m *Manager) Disconnect(owner, loginID string) error {
 	})
 }
 
-// Logout 在 WhatsApp 确认可用设备已解绑后删除登录。已有设备缺失的记录可直接移除。
-// 严格账号清理的进度回执和旧业务表清理由 account-cleanup 接口单独负责。
+// Logout 尝试解绑 WhatsApp 设备，并始终清理本地登录和设备数据。
+// 远端解绑失败会返回错误，但不会阻止本地清理。
 func (m *Manager) Logout(ctx context.Context, owner, loginID string) error {
 	return m.withSession(owner, loginID, func(s *session) error {
 		ctx, done := m.operationContext(ctx)
 		defer done()
-		stage, err := m.getAccountCleanupStage(ctx, loginID)
-		if err != nil {
-			return err
-		}
-		if stage != nil && stage.RemoteLogoutCompleted && !stage.CleanupCompleted {
-			return ErrCleanupPending
-		}
-		_, device, err := inboxsession.RestoreDevice(ctx, loginID, &s.metadata, m.devices.GetDevice)
+		deviceJID, device, err := inboxsession.RestoreDevice(ctx, loginID, &s.metadata, m.devices.GetDevice)
 		if err != nil {
 			return fmt.Errorf("load device for logout: %w", err)
 		}
+		var remoteErr error
 		if device != nil {
 			client := s.connectedClient()
 			if client == nil {
-				return ErrNotConnected
-			}
-			if err = client.Logout(ctx); err != nil {
-				return fmt.Errorf("unlink WhatsApp device: %w", err)
+				remoteErr = ErrNotConnected
+			} else if err = client.Logout(ctx); err != nil {
+				remoteErr = fmt.Errorf("unlink WhatsApp device: %w", err)
 			}
 		}
 		s.stop()
 		s.setState(StateLoggedOut, "")
-		if err = m.logins.DeleteByOwner(ctx, s.record.Owner, s.record.ID); err != nil {
-			return fmt.Errorf("delete WhatsApp login: %w", err)
+		deviceJIDText := ""
+		if !deviceJID.IsEmpty() {
+			deviceJIDText = deviceJID.String()
+		}
+		if err = m.deleteLocalAccount(ctx, s.record.Owner, s.record.ID, deviceJIDText); err != nil {
+			return err
 		}
 		m.mu.Lock()
 		delete(m.sessions, s.record.ID)
 		m.mu.Unlock()
-		return nil
+		return remoteErr
 	})
 }
 
