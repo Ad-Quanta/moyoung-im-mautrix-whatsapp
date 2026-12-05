@@ -39,9 +39,13 @@ func ExtractMessage(msg *waE2E.Message, parsedType string) ExtractedMessage {
 	case strings.HasPrefix(parsedType, "reaction"), parsedType == "reaction remove",
 		parsedType == "encrypted reaction", parsedType == "edit", parsedType == "revoke",
 		parsedType == "encrypted comment", parsedType == "comment",
-		strings.HasPrefix(parsedType, "poll "), parsedType == "ignore",
-		strings.HasPrefix(parsedType, "unknown_protocol_"):
+		parsedType == "ignore", strings.HasPrefix(parsedType, "unknown_protocol_"):
 		out.Skip = true
+		return out
+	case strings.HasPrefix(parsedType, "poll "):
+		// 投票消息没有收件箱专用的公共类型，统一保留为 unknown，不能直接丢弃。
+		out.MsgKind = "unknown"
+		out.Body = parsedType
 		return out
 	}
 

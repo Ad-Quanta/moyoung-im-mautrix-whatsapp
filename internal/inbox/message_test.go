@@ -16,8 +16,7 @@ func TestExtractInboxMessage_SkipsUnsupportedKinds(t *testing.T) {
 		"revoke",
 		"encrypted comment",
 		"comment",
-		"poll vote",
-		"ignore",
+				"ignore",
 		"unknown_protocol_99",
 	}
 	for _, parsedType := range cases {
@@ -25,6 +24,20 @@ func TestExtractInboxMessage_SkipsUnsupportedKinds(t *testing.T) {
 			out := ExtractMessage(&waE2E.Message{Conversation: proto.String("x")}, parsedType)
 			if !out.Skip {
 				t.Fatalf("expected skip for parsedType=%q", parsedType)
+			}
+		})
+	}
+}
+
+func TestExtractInboxMessage_StoresPollsAsUnknown(t *testing.T) {
+	for _, parsedType := range []string{"poll create", "poll create (v4)", "poll update", "poll vote"} {
+		t.Run(parsedType, func(t *testing.T) {
+			out := ExtractMessage(&waE2E.Message{}, parsedType)
+			if out.Skip {
+				t.Fatalf("poll should be stored, parsedType=%q", parsedType)
+			}
+			if out.MsgKind != "unknown" || out.Body != parsedType {
+				t.Fatalf("unexpected poll extract: %+v", out)
 			}
 		})
 	}
