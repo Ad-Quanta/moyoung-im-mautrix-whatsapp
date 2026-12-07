@@ -96,7 +96,7 @@ func runInbox(ctx context.Context, path string, rt *telemetry.Runtime) error {
 	}
 	cfg.Network.applyDeviceProfile()
 	prepareWhatsAppVersion(ctx, db, log)
-	manager := inboxservice.NewManager(ctx, db, "", log, cfg.Network.sessionConfig(), inbox.NewPushClient(cfg.Network.Inbox.PushURL, cfg.Network.Inbox.PushSecret))
+	manager := inboxservice.NewManager(ctx, db, "", log, cfg.Network.sessionConfig(), inbox.NewPushClient(cfg.Network.Inbox.PushURL))
 	defer manager.Stop()
 	if err = manager.Start(ctx); err != nil {
 		return fmt.Errorf("启动 WhatsApp Inbox: %w", err)

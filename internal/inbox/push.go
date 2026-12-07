@@ -15,20 +15,17 @@ import (
 // PushClient 将实时消息推给 im-router 收件箱，并提供群名查询。
 type PushClient struct {
 	url    string
-	secret string
 	client *http.Client
 }
 
 // NewPushClient 从 Inbox 配置创建 Router 内部 HTTP 客户端。
-func NewPushClient(url, secret string) *PushClient {
+func NewPushClient(url string) *PushClient {
 	url = strings.TrimSpace(url)
-	secret = strings.TrimSpace(secret)
 	if url == "" {
 		return nil
 	}
 	return &PushClient{
 		url:    strings.TrimRight(url, "/"),
-		secret: secret,
 		client: &http.Client{Timeout: 15 * time.Second},
 	}
 }
@@ -106,9 +103,6 @@ func (c *PushClient) postJSON(ctx context.Context, endpoint string, payload any)
 }
 
 func (c *PushClient) setAuth(req *http.Request) {
-	if c.secret != "" {
-		req.Header.Set("Authorization", "Bearer "+c.secret)
-	}
 }
 
 func (c *PushClient) do(req *http.Request) (*http.Response, error) {

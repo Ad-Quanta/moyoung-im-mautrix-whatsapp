@@ -3,7 +3,6 @@ package inboxhttp
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +17,8 @@ import (
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/inboxsession"
 )
 
-// Config 保存 Router 密钥和既有登录权限策略。
+// Config 保存既有登录权限策略。
 type Config struct {
-	SharedSecret    string
 	FailOnWebAuthn  bool
 	LoginPermission func(owner string) (allowed bool, maxLogins int)
 	ContactName     func(inboxservice.Contact) (string, error)
@@ -39,7 +37,7 @@ func New(manager *inboxservice.Manager, cfg Config) *Server {
 	s.routes()
 	return s
 }
-func (s *Server) Handler() http.Handler { return s.auth(s.mux) }
+func (s *Server) Handler() http.Handler { return s.bindRequest(s.mux) }
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /_matrix/provision/v3/whoami", s.whoami)
 	s.mux.HandleFunc("GET /_matrix/provision/v3/logins", s.logins)
@@ -54,12 +52,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /_matrix/provision/v3/inbox/send/{loginID}", s.send)
 	s.mux.HandleFunc("POST /_matrix/provision/v3/inbox/download/{loginID}", s.download)
 }
-func (s *Server) auth(next http.Handler) http.Handler {
+func (s *Server) bindRequest(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.config.SharedSecret == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.config.SharedSecret)) != 1 {
-			jsonError(w, http.StatusUnauthorized, errors.New("invalid provisioning secret"))
-			return
-		}
+		// 内网接口仍校验绑定键并执行现有登录权限策略。
 		key, err := requestBinding(r)
 		if err != nil {
 			jsonError(w, 400, err)

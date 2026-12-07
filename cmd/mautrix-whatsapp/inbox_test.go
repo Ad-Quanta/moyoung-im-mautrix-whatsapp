@@ -29,8 +29,6 @@ func TestInboxConfig(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(`appservice:
   hostname: 127.0.0.1
   port: 29318
-provisioning:
-  shared_secret: provision-secret-for-test
 bridge:
   permissions:
     "*": user
@@ -39,7 +37,6 @@ network:
   initial_auto_reconnect: true
   inbox:
     push_url: http://im-router:8080/internal/whatsapp/events
-    push_secret: push-secret-for-test
 `), 0600))
 	cfg, err := loadInboxConfig(path)
 	require.NoError(t, err)
@@ -50,21 +47,19 @@ network:
 	require.Zero(t, max)
 }
 
-// 验证协议路由、Bearer 鉴权、绑定键校验和流程名称不依赖 Matrix 对象。
+// 验证协议路由、绑定键校验和流程名称不依赖 Matrix 对象。
 func TestInboxHTTPProtocol(t *testing.T) {
-	server := inboxhttp.New(nil, inboxhttp.Config{SharedSecret: "provision-secret-for-test"})
+	server := inboxhttp.New(nil, inboxhttp.Config{})
 	handler := server.Handler()
-	request := func(method, path, owner, secret string) *httptest.ResponseRecorder {
+	request := func(method, path, owner string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path+"?user_id="+owner, nil)
-		r.Header.Set("Authorization", "Bearer "+secret)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w
 	}
-	require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, "/_matrix/provision/v3/login/flows", "@binding_test:localhost", "bad").Code)
-	require.Equal(t, http.StatusBadRequest, request(http.MethodGet, "/_matrix/provision/v3/login/flows", "invalid", "provision-secret-for-test").Code)
-	require.Equal(t, http.StatusOK, request(http.MethodGet, "/_matrix/provision/v3/login/flows", "@binding_test:localhost", "provision-secret-for-test").Code)
-	require.Contains(t, request(http.MethodGet, "/_matrix/provision/v3/login/flows", "@binding_test:localhost", "provision-secret-for-test").Body.String(), inboxsession.LoginFlowIDQR)
+	require.Equal(t, http.StatusBadRequest, request(http.MethodGet, "/_matrix/provision/v3/login/flows", "invalid").Code)
+	require.Equal(t, http.StatusOK, request(http.MethodGet, "/_matrix/provision/v3/login/flows", "@binding_test:localhost").Code)
+	require.Contains(t, request(http.MethodGet, "/_matrix/provision/v3/login/flows", "@binding_test:localhost").Body.String(), inboxsession.LoginFlowIDQR)
 	server.Close()
 }
 
@@ -95,12 +90,11 @@ func TestStrictCleanupResumesFromStoredStage(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, inboxservice.StateLoggedOut, rows[0].Status.StateEvent)
 	require.ErrorIs(t, manager.Connect(key, id), inboxservice.ErrCleanupPending)
-	provision := inboxhttp.New(manager, inboxhttp.Config{SharedSecret: "provision-secret-for-test"})
+	provision := inboxhttp.New(manager, inboxhttp.Config{})
 	defer provision.Close()
 	handler := inboxHandler(provision.Handler())
 	request := func(method, path, owner string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, "/_matrix/provision/v3"+path+"?user_id="+url.QueryEscape(owner), strings.NewReader(`{}`))
-		r.Header.Set("Authorization", "Bearer provision-secret-for-test")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w

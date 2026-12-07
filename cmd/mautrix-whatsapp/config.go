@@ -33,11 +33,11 @@ type inboxConfig struct {
 		Hostname string `yaml:"hostname"`
 		Port     uint16 `yaml:"port"`
 	} `yaml:"appservice"`
-	Database     dbutil.Config     `yaml:"database"`
-	Logging      zeroconfig.Config `yaml:"logging"`
+	Database dbutil.Config     `yaml:"database"`
+	Logging  zeroconfig.Config `yaml:"logging"`
+	// Provisioning 仅保留登录流程相关选项。
 	Provisioning struct {
-		SharedSecret   string `yaml:"shared_secret"`
-		FailOnWebAuthn bool   `yaml:"fail_on_webauthn"`
+		FailOnWebAuthn bool `yaml:"fail_on_webauthn"`
 	} `yaml:"provisioning"`
 	Bridge struct {
 		Permissions map[string]loginPermission `yaml:"permissions"`
@@ -59,8 +59,7 @@ type networkConfig struct {
 	UseRetryStore         bool   `yaml:"use_whatsapp_retry_store"`
 	ForceActiveReceipts   bool   `yaml:"force_active_delivery_receipts"`
 	Inbox                 struct {
-		PushURL    string `yaml:"push_url"`
-		PushSecret string `yaml:"push_secret"`
+		PushURL string `yaml:"push_url"`
 	} `yaml:"inbox"`
 }
 
@@ -104,11 +103,8 @@ func loadInboxConfig(path string) (*inboxConfig, error) {
 	if err = yaml.Unmarshal(data, cfg); err != nil {
 		return nil, err
 	}
-	if len(cfg.Provisioning.SharedSecret) < 16 {
-		return nil, fmt.Errorf("provisioning.shared_secret 至少需要 16 字节")
-	}
-	if strings.TrimSpace(cfg.Network.Inbox.PushURL) == "" || strings.TrimSpace(cfg.Network.Inbox.PushSecret) == "" {
-		return nil, fmt.Errorf("network.inbox.push_url 和 push_secret 必须配置")
+	if strings.TrimSpace(cfg.Network.Inbox.PushURL) == "" {
+		return nil, fmt.Errorf("network.inbox.push_url 必须配置")
 	}
 	cfg.Listen = strings.TrimSpace(cfg.Listen)
 	if cfg.Listen == "" {
@@ -128,7 +124,7 @@ func loadInboxConfig(path string) (*inboxConfig, error) {
 }
 
 func (cfg *inboxConfig) httpConfig() inboxhttp.Config {
-	return inboxhttp.Config{SharedSecret: cfg.Provisioning.SharedSecret, FailOnWebAuthn: cfg.Provisioning.FailOnWebAuthn, LoginPermission: cfg.loginPermission, ContactName: cfg.contactName}
+	return inboxhttp.Config{FailOnWebAuthn: cfg.Provisioning.FailOnWebAuthn, LoginPermission: cfg.loginPermission, ContactName: cfg.contactName}
 }
 
 // contactName 沿用部署中的联系人备注和名称模板，也兼容旧模板字段。

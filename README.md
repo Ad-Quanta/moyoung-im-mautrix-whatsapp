@@ -9,7 +9,7 @@ go build ./cmd/mautrix-whatsapp
 ./mautrix-whatsapp -config /data/config.yaml
 ```
 
-在配置中填写 `listen`、`database.schema`、`provisioning.shared_secret`，以及 `network.inbox` 的 `push_url` 和 `push_secret`。数据库连接来自 `DB_DSN`。`GET /health` 用于健康检查。Router 继续使用 `/_matrix/provision/v3` 路径和既有绑定键。启动时不加载 Matrix registration。
+在配置中填写 `listen`、`database.schema` 和 `network.inbox.push_url`。数据库连接来自 `DB_DSN`。`GET /health` 用于健康检查。Router 继续使用 `/_matrix/provision/v3` 路径和既有绑定键。启动时不加载 Matrix registration。
 
 ## 数据库
 
