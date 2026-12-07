@@ -99,7 +99,8 @@ func loadInboxConfig(path string) (*inboxConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := &inboxConfig{Network: networkConfig{OSName: "WhatsApp Inbox", BrowserName: "unknown", DisplayNameTemplate: `{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)`, EnableStatusBroadcast: true, InitialAutoReconnect: true}}
+	// 配置省略设备字段时，默认以 Chrome 名称和浏览器类型配对。
+	cfg := &inboxConfig{Network: networkConfig{OSName: "Chrome", BrowserName: "chrome", DisplayNameTemplate: `{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)`, EnableStatusBroadcast: true, InitialAutoReconnect: true}}
 	if err = yaml.Unmarshal(data, cfg); err != nil {
 		return nil, err
 	}
