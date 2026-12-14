@@ -78,6 +78,9 @@ func accessLogMiddleware(log zerolog.Logger) func(http.Handler) http.Handler {
 			event := log.Info()
 			if status >= 500 {
 				event = log.Error()
+			} else if status < 400 && (r.URL.Path == "/_matrix/provision/v3/whoami" || r.URL.Path == "/health") {
+				// 自动状态探测和容器健康检查的成功请求量较大，降为 Debug 避免污染 Info 日志。
+				event = log.Debug()
 			}
 			event = event.
 				Str("http_method", r.Method).

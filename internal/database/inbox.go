@@ -12,8 +12,11 @@ import (
 //go:embed migrations/000001_init.up.sql
 var initialSchema string
 
+//go:embed migrations/000002_event_buffer_insert_ts_idx.up.sql
+var eventBufferInsertTimestampIndex string
+
 // 数组下标从零开始，迁移文件从 000001 开始。后续变更按顺序追加。
-var inboxMigrations = [...]string{initialSchema}
+var inboxMigrations = [...]string{initialSchema, eventBufferInsertTimestampIndex}
 
 // 在同一数据库内按 schema 串行创建和迁移，互不阻塞其他实例的独立 schema。
 const lockInboxSchema = `SELECT pg_advisory_xact_lock(hashtextextended('whatsapp-inbox:' || $1::text, 0))`
