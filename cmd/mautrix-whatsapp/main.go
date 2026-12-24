@@ -86,7 +86,7 @@ func runInbox(ctx context.Context, path string, rt *telemetry.Runtime) error {
 		log = *buildFallbackLogger(rt)
 	}
 	exzerolog.SetupDefaults(&log)
-	db, err := database.Open(ctx, path, cfg.Database, log)
+	db, err := database.Open(ctx, path, cfg.Database.Config, log)
 	if err != nil {
 		return err
 	}
@@ -96,7 +96,11 @@ func runInbox(ctx context.Context, path string, rt *telemetry.Runtime) error {
 	}
 	cfg.Network.applyDeviceProfile()
 	prepareWhatsAppVersion(ctx, db, log)
-	manager := inboxservice.NewManager(ctx, db, "", log, cfg.Network.sessionConfig(), inbox.NewPushClient(cfg.Network.Inbox.PushURL))
+	inboxSink, err := inbox.NewDatabaseSink(db, cfg.Network.Inbox.Schema)
+	if err != nil {
+		return fmt.Errorf("初始化 Inbox 数据库写入器: %w", err)
+	}
+	manager := inboxservice.NewManager(ctx, db, "", log, cfg.Network.sessionConfig(), inboxSink)
 	defer manager.Stop()
 	if err = manager.Start(ctx); err != nil {
 		return fmt.Errorf("启动 WhatsApp Inbox: %w", err)

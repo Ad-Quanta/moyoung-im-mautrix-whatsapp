@@ -109,9 +109,9 @@ func Send(ctx context.Context, client *whatsmeow.Client, req SendRequest) (*Send
 	}
 
 	msgID := client.GenerateMessageID()
-	resp, err := client.SendMessage(ctx, chatJID, waMsg, whatsmeow.SendRequestExtra{ID: msgID})
+	resp, err := sendMessageWithRetry(ctx, client, chatJID, waMsg, msgID)
 	if err != nil {
-		return nil, fmt.Errorf("send message: %w", err)
+		return nil, fmt.Errorf("send message after %d retries: %w", sendMessageRetryCount, err)
 	}
 	out := &SendResponse{
 		OK:        true,
@@ -129,6 +129,38 @@ func Send(ctx context.Context, client *whatsmeow.Client, req SendRequest) (*Send
 		out.MediaType = string(mediaType)
 	}
 	return out, nil
+}
+
+const (
+	// sendMessageRetryCount 表示首次发送失败后的额外重试次数。
+	sendMessageRetryCount     = 3
+	sendMessageRetryBaseDelay = time.Second
+)
+
+// sendMessageWithRetry 发送失败时按固定退避重试，避免瞬时网络抖动直接暴露为发送失败。
+func sendMessageWithRetry(ctx context.Context, client *whatsmeow.Client, chatJID types.JID, msg *waE2E.Message, msgID types.MessageID) (whatsmeow.SendResponse, error) {
+	var resp whatsmeow.SendResponse
+	var err error
+	for attempt := 0; attempt <= sendMessageRetryCount; attempt++ {
+		resp, err = client.SendMessage(ctx, chatJID, msg, whatsmeow.SendRequestExtra{ID: msgID})
+		if err == nil {
+			return resp, nil
+		}
+		if attempt == sendMessageRetryCount {
+			break
+		}
+		delay := sendMessageRetryBaseDelay * time.Duration(1<<attempt)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return whatsmeow.SendResponse{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return whatsmeow.SendResponse{}, err
 }
 
 // Download 根据 Router 保存的媒体凭据下载文件，过期时调用当前会话的手机重传处理。

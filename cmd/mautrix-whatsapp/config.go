@@ -27,13 +27,19 @@ import (
 )
 
 // inboxConfig 读取已部署 YAML 中独立服务使用的字段。
+// databaseConfig 同时承载 dbutil 连接池配置和本项目使用的 schema 字段。
+type databaseConfig struct {
+	dbutil.Config `yaml:",inline"`
+	Schema        string `yaml:"schema"`
+}
+
 type inboxConfig struct {
 	Listen     string `yaml:"listen"`
 	AppService struct {
 		Hostname string `yaml:"hostname"`
 		Port     uint16 `yaml:"port"`
 	} `yaml:"appservice"`
-	Database dbutil.Config     `yaml:"database"`
+	Database databaseConfig    `yaml:"database"`
 	Logging  zeroconfig.Config `yaml:"logging"`
 	// Provisioning 仅保留登录流程相关选项。
 	Provisioning struct {
@@ -55,11 +61,13 @@ type networkConfig struct {
 	GetProxyURL           string `yaml:"get_proxy_url"`
 	ProxyOnlyLogin        bool   `yaml:"proxy_only_login"`
 	EnableStatusBroadcast bool   `yaml:"enable_status_broadcast"`
-	InitialAutoReconnect  bool   `yaml:"initial_auto_reconnect"`
 	UseRetryStore         bool   `yaml:"use_whatsapp_retry_store"`
 	ForceActiveReceipts   bool   `yaml:"force_active_delivery_receipts"`
+	RecoveryConcurrency   int    `yaml:"recovery_connect_concurrency"`
+	MaxConnectFailures    int    `yaml:"max_connect_failures_before_logout"`
+	PairingConcurrency    int    `yaml:"pairing_connect_concurrency"`
 	Inbox                 struct {
-		PushURL string `yaml:"push_url"`
+		Schema string `yaml:"schema"`
 	} `yaml:"inbox"`
 }
 
@@ -99,13 +107,24 @@ func loadInboxConfig(path string) (*inboxConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 配置省略设备字段时，默认以 Chrome 名称和浏览器类型配对。
-	cfg := &inboxConfig{Network: networkConfig{OSName: "Chrome", BrowserName: "chrome", DisplayNameTemplate: `{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)`, EnableStatusBroadcast: true, InitialAutoReconnect: true}}
-	if err = yaml.Unmarshal(data, cfg); err != nil {
+	// 配置省略设备字段时，默认以 Chrome 名称和浏览器类型配对。严格拒绝程序未定义的字段，避免无效配置静默失效。
+	cfg := &inboxConfig{Network: networkConfig{OSName: "Chrome", BrowserName: "chrome", DisplayNameTemplate: `{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)`, EnableStatusBroadcast: false}}
+	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
+	decoder.KnownFields(true)
+	if err = decoder.Decode(cfg); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(cfg.Network.Inbox.PushURL) == "" {
-		return nil, fmt.Errorf("network.inbox.push_url 必须配置")
+	if cfg.Network.RecoveryConcurrency <= 0 {
+		cfg.Network.RecoveryConcurrency = 5
+	}
+	if cfg.Network.MaxConnectFailures <= 0 {
+		cfg.Network.MaxConnectFailures = 3
+	}
+	if cfg.Network.PairingConcurrency <= 0 {
+		cfg.Network.PairingConcurrency = 1
+	}
+	if strings.TrimSpace(cfg.Network.Inbox.Schema) == "" {
+		cfg.Network.Inbox.Schema = "whatsapp_inbox"
 	}
 	cfg.Listen = strings.TrimSpace(cfg.Listen)
 	if cfg.Listen == "" {
@@ -178,7 +197,8 @@ func (cfg networkConfig) applyDeviceProfile() {
 
 func (cfg networkConfig) sessionConfig() inboxservice.Config {
 	return inboxservice.Config{
-		InitialAutoReconnect: cfg.InitialAutoReconnect, UseRetryMessageStore: cfg.UseRetryStore, ForceActiveReceipts: cfg.ForceActiveReceipts,
+		UseRetryMessageStore: cfg.UseRetryStore, ForceActiveReceipts: cfg.ForceActiveReceipts,
+		RecoveryConcurrency: cfg.RecoveryConcurrency, MaxConnectFailures: cfg.MaxConnectFailures, PairingConcurrency: cfg.PairingConcurrency,
 		LiveEvents:      inbox.LiveEventOptions{EnableStatusBroadcast: cfg.EnableStatusBroadcast, DisableNewsletter: store.BaseClientPayload.GetUserAgent().GetPlatform() == waWa6.ClientPayload_UserAgent_MACOS},
 		ConfigureClient: cfg.configureClient,
 	}

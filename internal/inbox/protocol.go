@@ -1,7 +1,9 @@
 // Package inbox 定义 WhatsApp 实时消息及其与 Router 的数据协议。
 package inbox
 
-// MessageEvent 桥 → im-router 的推送载荷；密钥字段仅内网使用。
+import "context"
+
+// MessageEvent 是 WhatsApp 解析后的 Inbox 业务消息。密钥字段仅在数据库内部使用。
 type MessageEvent struct {
 	LoginID    string        `json:"login_id"`
 	ChatID     string        `json:"chat_id"`
@@ -30,7 +32,7 @@ type MessageMedia struct {
 	MediaType        string `json:"media_type,omitempty"`
 }
 
-// ChatNameEvent 仅更新群正式名称，不写消息行；group_name 为空表示空名终态。
+// ChatNameEvent 仅更新 Inbox 群正式名称，不写消息行。group_name 为空表示空名终态。
 type ChatNameEvent struct {
 	LoginID   string `json:"login_id"`
 	ChatID    string `json:"chat_id"`
@@ -83,4 +85,11 @@ type DownloadRequest struct {
 	MediaType     string `json:"media_type"`
 	FileLength    uint64 `json:"file_length"`
 	MimeType      string `json:"mime_type"`
+}
+
+// EventSink 将 WhatsApp 解析后的事件写入 Inbox，或查询 Inbox 中的群名。
+type EventSink interface {
+	InsertMessage(context.Context, MessageEvent) error
+	UpdateChatName(context.Context, ChatNameEvent) error
+	LookupChatName(context.Context, string, string) (ChatNameLookup, error)
 }

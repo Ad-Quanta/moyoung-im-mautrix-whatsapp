@@ -20,14 +20,25 @@ func (m *Manager) NewPairing(phoneCode bool) (*inboxsession.Pairing, error) {
 	if err := m.ready(); err != nil {
 		return nil, err
 	}
-	return inboxsession.NewPairing(phoneCode, m.log, m.devices.NewDevice, func(ctx context.Context, client *whatsmeow.Client) error {
+	pairing := inboxsession.NewPairing(phoneCode, m.log, m.devices.NewDevice, func(ctx context.Context, client *whatsmeow.Client) error {
 		// 配对阶段也禁止下载历史消息包。
 		client.ManualHistorySyncDownload = true
 		if m.config.ConfigureClient != nil {
 			return m.config.ConfigureClient(ctx, client, true)
 		}
 		return nil
-	}), nil
+	})
+	pairing.SetConnectionSlot(func(ctx context.Context) error {
+		select {
+		case m.pairingGate <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-m.ctx.Done():
+			return m.ctx.Err()
+		}
+	}, func() { <-m.pairingGate })
+	return pairing, nil
 }
 
 // CompletePairing 从已保存的设备创建运行会话，配对状态机已关闭原连接并移除事件处理器。
@@ -95,7 +106,7 @@ func (m *Manager) CompletePairing(ctx context.Context, owner string, pairing *in
 	m.mu.Lock()
 	m.sessions[id] = s
 	m.mu.Unlock()
-	m.connect(s)
+	m.connect(s, false)
 	if oldDeviceJID != "" {
 		go m.logoutPreviousDevice(id, oldDeviceJID)
 	}

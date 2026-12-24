@@ -3,9 +3,12 @@ package inboxservice
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/inbox"
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/inboxsession"
@@ -47,23 +50,29 @@ type Snapshot struct {
 }
 
 type session struct {
-	record      *inboxsession.LoginRecord
-	metadata    inboxsession.UserLoginMetadata
-	metadataErr error
-	state       atomic.Pointer[Status]
+	record            *inboxsession.LoginRecord
+	metadata          inboxsession.UserLoginMetadata
+	metadataErr       error
+	state             atomic.Pointer[Status]
+	connectFailures   atomic.Int32
+	autoLogoutStarted atomic.Bool
+	reconnectPending  atomic.Bool
 	// run 的替换由 Manager 的同一登录锁保护，事件闭包只访问创建时捕获的 run。
 	run *connection
 }
 
 type connection struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	dialDone  chan struct{}
-	client    atomic.Pointer[whatsmeow.Client]
-	handlerID uint32
-	live      *inbox.LiveEvents
-	media     *inbox.MediaRetry
-	ownLID    atomic.Pointer[types.JID]
+	loginID      string
+	connectionID string
+	queuedAt     time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
+	dialDone     chan struct{}
+	client       atomic.Pointer[whatsmeow.Client]
+	handlerID    uint32
+	live         *inbox.LiveEvents
+	media        *inbox.MediaRetry
+	ownLID       atomic.Pointer[types.JID]
 }
 
 func newSession(record *inboxsession.LoginRecord) *session {
@@ -93,12 +102,92 @@ func (s *session) connectedClient() *whatsmeow.Client {
 	return nil
 }
 
-func (m *Manager) connect(s *session) {
+func (m *Manager) connect(s *session, recovery bool) {
+	m.scheduleReconnect(s, 0)
+}
+
+// scheduleReconnect 将所有连接请求放入统一队列，避免 WhatsMeow 各自并发重连。
+func (m *Manager) scheduleReconnect(s *session, delay time.Duration) {
+	if s == nil || s.autoLogoutStarted.Load() || m.ctx.Err() != nil {
+		return
+	}
+	if !s.reconnectPending.CompareAndSwap(false, true) {
+		return
+	}
+	queue := m.recoveryQueue
+	if queue == nil {
+		s.reconnectPending.Store(false)
+		return
+	}
+	enqueue := func() {
+		select {
+		case queue <- s:
+		case <-m.ctx.Done():
+			s.reconnectPending.Store(false)
+		}
+	}
+	if delay <= 0 {
+		enqueue()
+		return
+	}
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			enqueue()
+		case <-m.ctx.Done():
+			s.reconnectPending.Store(false)
+		}
+	}()
+}
+
+// connectNow 由统一连接 worker 调用，单个账号的旧连接会先被安全停止。
+func (m *Manager) connectNow(s *session) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			m.log.Error().Interface("panic", recovered).Str("login_id", s.record.ID).Msg("WhatsApp 连接任务异常")
+		}
+	}()
+	s.stop()
 	ctx, cancel := context.WithCancel(m.ctx)
-	run := &connection{ctx: ctx, cancel: cancel, dialDone: make(chan struct{})}
+	run := &connection{loginID: s.record.ID, connectionID: uuid.NewString(), queuedAt: time.Now(), ctx: ctx, cancel: cancel, dialDone: make(chan struct{})}
 	s.run = run
 	s.setState(StateConnecting, "")
-	go m.dial(s, run)
+	m.runDial(s, run)
+}
+
+// runDial 统一记录连接耗时、队列等待时间、当前执行数和队列长度。
+func (m *Manager) runDial(s *session, run *connection) {
+	started := time.Now()
+	active := m.recoveryActive.Add(1)
+	queueWait := started.Sub(run.queuedAt)
+	defer func() {
+		activeAfter := m.recoveryActive.Add(-1)
+		m.log.Info().
+			Str("connection_id", run.connectionID).
+			Str("login_id", run.loginID).
+			Int64("reconnect_duration_ms", time.Since(started).Milliseconds()).
+			Int64("reconnect_queue_wait_ms", queueWait.Milliseconds()).
+			Int("reconnect_active", int(activeAfter)).
+			Int("reconnect_queue_length", m.recoveryQueueLength()).
+			Msg("WhatsApp 重连任务完成")
+	}()
+	m.log.Info().
+		Str("connection_id", run.connectionID).
+		Str("login_id", run.loginID).
+		Int64("reconnect_queue_wait_ms", queueWait.Milliseconds()).
+		Int("reconnect_active", int(active)).
+		Int("reconnect_queue_length", m.recoveryQueueLength()).
+		Msg("WhatsApp 重连任务开始")
+	m.dial(s, run)
+}
+
+func runID(run *connection) string {
+	if run == nil {
+		return ""
+	}
+	return run.connectionID
 }
 
 func (m *Manager) dial(s *session, run *connection) {
@@ -106,30 +195,30 @@ func (m *Manager) dial(s *session, run *connection) {
 	log := m.log.With().Str("login_id", s.record.ID).Logger()
 	if s.metadataErr != nil {
 		log.Err(s.metadataErr).Msg("无法解析 WhatsApp 登录记录")
-		s.setState(StateUnknownError, "wa-invalid-login-metadata")
+		m.recordConnectFailure(s, run, s.metadataErr, "wa-invalid-login-metadata")
 		return
 	}
 	ownJID, device, err := inboxsession.RestoreDevice(run.ctx, s.record.ID, &s.metadata, m.devices.GetDevice)
 	if err != nil {
 		log.Err(err).Msg("无法读取 WhatsApp 设备")
-		s.setState(StateUnknownError, "wa-device-restore-failed")
+		m.recordConnectFailure(s, run, err, "wa-device-restore-failed")
 		return
 	}
 	if device == nil {
-		s.setState(StateBadCredentials, "wa-not-logged-in")
+		m.recordConnectFailure(s, run, errors.New("WhatsApp device is not logged in"), "wa-not-logged-in")
 		return
 	}
-	client := m.newClient(run.ctx, log, device)
+	client := m.newClient(s, run.ctx, log, device)
 	if m.config.ConfigureClient != nil {
 		if err = m.config.ConfigureClient(run.ctx, client, false); err != nil {
 			log.Err(err).Msg("无法配置 WhatsApp 连接")
-			s.setState(StateUnknownError, "wa-client-config-failed")
+			m.recordConnectFailure(s, run, err, "wa-client-config-failed")
 			return
 		}
 	}
 	lid := device.GetLID().ToNonAD()
 	run.ownLID.Store(&lid)
-	run.live = inbox.NewLiveEvents(run.ctx, s.record.ID, log, client, m.push, m.config.LiveEvents)
+	run.live = inbox.NewLiveEvents(run.ctx, s.record.ID, log, client, m.sink, m.config.LiveEvents)
 	run.media = inbox.NewMediaRetry(run.ctx, client, func(jid types.JID) bool {
 		jid = jid.ToNonAD()
 		return !jid.IsEmpty() && (jid == ownJID.ToNonAD() || jid == *run.ownLID.Load() || slices.Contains(s.metadata.PreviousOwnLIDs, jid))
@@ -141,25 +230,78 @@ func (m *Manager) dial(s *session, run *connection) {
 	run.client.Store(client)
 	if err = client.ConnectContext(run.ctx); err != nil && run.ctx.Err() == nil {
 		log.Err(err).Msg("WhatsApp 连接失败")
-		current := s.state.Load()
-		if current.StateEvent == StateConnecting {
-			s.state.CompareAndSwap(current, &Status{StateEvent: StateUnknownError, Error: "wa-connection-failed", Timestamp: time.Now().Unix()})
-		}
+		m.recordConnectFailure(s, run, err, "wa-connection-failed")
 	}
 }
 
-func (m *Manager) newClient(ctx context.Context, log zerolog.Logger, device *store.Device) *whatsmeow.Client {
+// recordConnectFailure 统计连续连接失败，达到阈值后清理本地登录状态。
+func (m *Manager) recordConnectFailure(s *session, run *connection, err error, code string) {
+	count := int(s.connectFailures.Add(1))
+	s.setState(StateUnknownError, code)
+	maxFailures := m.config.MaxConnectFailures
+	if maxFailures <= 0 {
+		maxFailures = 3
+	}
+	m.log.Error().Str("login_id", s.record.ID).Str("connection_id", runID(run)).Int("failure_count", count).Err(err).Msg("WhatsApp 连接失败")
+	if count > maxFailures && s.autoLogoutStarted.CompareAndSwap(false, true) {
+		go m.autoLogoutAfterConnectFailures(s, run, count, err)
+		return
+	}
+	// 退避时间沿用 WhatsMeow 的增长思路，避免断网时快速重试形成风暴。
+	delay := time.Duration(count*2) * time.Second
+	if delay > time.Minute {
+		delay = time.Minute
+	}
+	m.scheduleReconnect(s, delay)
+}
+
+// autoLogoutAfterConnectFailures 删除失联账号的本地设备和登录记录，等待用户重新扫码。
+func (m *Manager) autoLogoutAfterConnectFailures(s *session, run *connection, count int, cause error) {
+	if run != nil {
+		<-run.dialDone
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			m.log.Error().Interface("panic", recovered).Str("login_id", s.record.ID).Msg("自动注销 WhatsApp 账号时发生异常")
+		}
+	}()
+	if current := m.get(s.record.ID); current != s {
+		return
+	}
+	s.stop()
+	s.setState(StateLoggedOut, "wa-auto-logout-after-connect-failures")
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(m.ctx), 30*time.Second)
+	defer cancel()
+	deviceJID := ""
+	if s.metadata.WADeviceID != 0 {
+		deviceJID = inboxsession.DeviceJID(s.record.ID, s.metadata.WADeviceID).String()
+	}
+	if err := m.deleteLocalAccount(ctx, s.record.Owner, s.record.ID, deviceJID); err != nil {
+		m.log.Error().Err(err).Str("login_id", s.record.ID).Int("failure_count", count).Err(cause).Msg("自动注销 WhatsApp 账号失败")
+		return
+	}
+	m.mu.Lock()
+	delete(m.sessions, s.record.ID)
+	m.mu.Unlock()
+	m.log.Warn().Str("login_id", s.record.ID).Int("failure_count", count).Msg("WhatsApp 连接失败次数超限，已清理登录状态，等待重新扫码")
+}
+
+func (m *Manager) newClient(s *session, ctx context.Context, log zerolog.Logger, device *store.Device) *whatsmeow.Client {
 	client := whatsmeow.NewClient(device, waLog.Zerolog(log))
 	client.BackgroundEventCtx = log.WithContext(ctx)
-	client.InitialAutoReconnect = m.config.InitialAutoReconnect
+	// 关闭 WhatsMeow 内部自动重连，所有重连统一交给 Manager 的全局队列。
+	client.EnableAutoReconnect = false
+	client.InitialAutoReconnect = false
 	client.UseRetryMessageStore = m.config.UseRetryMessageStore
 	client.SetForceActiveDeliveryReceipts(m.config.ForceActiveReceipts)
 	client.SynchronousAck = true
-	client.EnableDecryptedEventBuffer = true
+	// 收件箱模式只做尽力投递，不在桥侧持久化临时解密事件。
+	client.EnableDecryptedEventBuffer = false
 	// 只接收实时消息，禁止 WhatsMeow 自动下载历史消息包。
 	client.ManualHistorySyncDownload = true
 	client.SendReportingTokens = true
-	client.AutomaticMessageRerequestFromPhone = true
+	// 不向手机重新请求解密失败的消息，失败消息按尽力投递策略直接丢弃。
+	client.AutomaticMessageRerequestFromPhone = false
 	client.UnifiedSessionInterval = 24 * time.Hour
 	return client
 }
@@ -172,6 +314,8 @@ func (s *session) handleEvent(m *Manager, ctx context.Context, run *connection, 
 	case *events.Connected:
 		lid := client.Store.GetLID().ToNonAD()
 		run.ownLID.Store(&lid)
+		s.connectFailures.Store(0)
+		s.autoLogoutStarted.Store(false)
 		s.setState(StateConnected, "")
 		// 连接成功后把本机 PushName 写入登录资料，供 whoami 返回账号名称。
 		if client.Store != nil {
@@ -199,14 +343,18 @@ func (s *session) handleEvent(m *Manager, ctx context.Context, run *connection, 
 		if current.StateEvent == StateConnected || current.StateEvent == StateConnecting {
 			s.state.CompareAndSwap(current, &Status{StateEvent: StateTransientDisconnect, Error: "wa-disconnected", Timestamp: time.Now().Unix()})
 		}
+		m.scheduleReconnect(s, 2*time.Second)
 	case *events.StreamReplaced:
 		s.setState(StateUnknownError, "wa-stream-replaced")
+		m.scheduleReconnect(s, 2*time.Second)
 	case *events.ClientOutdated:
 		s.setState(StateUnknownError, "wa-client-outdated")
+		m.scheduleReconnect(s, 2*time.Second)
 	case *events.TemporaryBan:
 		s.setState(StateBadCredentials, "wa-temporary-ban")
 	case *events.ConnectFailure, *events.StreamError:
 		s.setState(StateUnknownError, "wa-connection-failed")
+		m.scheduleReconnect(s, 2*time.Second)
 	case *events.MediaRetry:
 		run.media.Handle(ctx, evt)
 	default:

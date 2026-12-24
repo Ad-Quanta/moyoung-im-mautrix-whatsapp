@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/database"
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/inbox"
@@ -29,9 +30,12 @@ var (
 // Config 保存原生会话需要的网络选项，代理等网络设置由 ConfigureClient 提供。
 type Config struct {
 	LiveEvents           inbox.LiveEventOptions
-	InitialAutoReconnect bool
 	UseRetryMessageStore bool
 	ForceActiveReceipts  bool
+	RecoveryConcurrency  int
+	MaxConnectFailures   int
+	PairingConcurrency   int
+	EventSink            inbox.EventSink
 	ConfigureClient      func(context.Context, *whatsmeow.Client, bool) error
 }
 
@@ -45,22 +49,27 @@ type Manager struct {
 	bridgeID string
 	logins   *inboxsession.Store
 	devices  *sqlstore.Container
-	push     *inbox.PushClient
+	sink     inbox.EventSink
 
 	life     sync.RWMutex
 	started  bool
 	byID     *exsync.KeyedMutex[string]
 	mu       sync.RWMutex
 	sessions map[string]*session
+
+	recoveryQueue  chan *session
+	recoveryWG     sync.WaitGroup
+	pairingGate    chan struct{}
+	recoveryActive atomic.Int32
 }
 
 // NewManager 使用调用方按 YAML schema 打开的数据库，沿用已部署的登录和设备表。
-func NewManager(ctx context.Context, db *dbutil.Database, bridgeID string, log zerolog.Logger, cfg Config, push *inbox.PushClient) *Manager {
+func NewManager(ctx context.Context, db *dbutil.Database, bridgeID string, log zerolog.Logger, cfg Config, sink inbox.EventSink) *Manager {
 	ctx, cancel := context.WithCancel(ctx)
 	return &Manager{
 		ctx: ctx, cancel: cancel, log: log.With().Str("component", "inbox-session").Logger(),
 		config: cfg, db: db, bridgeID: bridgeID, logins: inboxsession.NewStore(db, bridgeID), devices: database.NewDeviceStore(db, log),
-		push: push, byID: exsync.NewKeyedMutex[string](), sessions: make(map[string]*session),
+		sink: sink, byID: exsync.NewKeyedMutex[string](), sessions: make(map[string]*session),
 	}
 }
 
@@ -98,13 +107,29 @@ func (m *Manager) Start(ctx context.Context) error {
 	for _, entry := range pending {
 		devices[entry[0]] = entry[1]
 	}
+	concurrency := m.config.RecoveryConcurrency
+	if concurrency <= 0 {
+		concurrency = 5
+	}
+	if m.config.MaxConnectFailures <= 0 {
+		m.config.MaxConnectFailures = 3
+	}
+	if m.config.PairingConcurrency <= 0 {
+		m.config.PairingConcurrency = 1
+	}
+	m.recoveryQueue = make(chan *session, len(records)+concurrency)
+	m.pairingGate = make(chan struct{}, m.config.PairingConcurrency)
+	for i := 0; i < concurrency; i++ {
+		m.recoveryWG.Add(1)
+		go m.recoveryWorker()
+	}
 	for _, record := range records {
 		s := newSession(record)
 		m.sessions[record.ID] = s
 		if jid := devices[record.ID]; jid != "" && jid == inboxsession.DeviceJID(record.ID, s.metadata.WADeviceID).String() {
 			s.setState(StateLoggedOut, "wa-cleanup-pending")
 		} else {
-			m.connect(s)
+			m.connect(s, true)
 		}
 	}
 	m.started = true
@@ -118,6 +143,39 @@ func (m *Manager) Stop() {
 	defer m.life.Unlock()
 	for _, s := range m.sessions {
 		s.stop()
+	}
+	m.recoveryWG.Wait()
+	m.recoveryQueue = nil
+}
+
+// recoveryQueueLength 返回当前等待恢复连接的账号数量。
+func (m *Manager) recoveryQueueLength() int {
+	if m.recoveryQueue == nil {
+		return 0
+	}
+	return len(m.recoveryQueue)
+}
+
+// recoveryWorker 统一处理启动恢复、手动连接和运行期间的断线重连。
+func (m *Manager) recoveryWorker() {
+	defer m.recoveryWG.Done()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case s := <-m.recoveryQueue:
+			if s == nil {
+				continue
+			}
+			s.reconnectPending.Store(false)
+			if current := m.get(s.record.ID); current != s || s.autoLogoutStarted.Load() {
+				continue
+			}
+			if s.connectedClient() != nil {
+				continue
+			}
+			m.connectNow(s)
+		}
 	}
 }
 
@@ -158,7 +216,7 @@ func (m *Manager) Connect(owner, loginID string) error {
 			}
 			s.stop()
 		}
-		m.connect(s)
+		m.connect(s, false)
 		return nil
 	})
 }

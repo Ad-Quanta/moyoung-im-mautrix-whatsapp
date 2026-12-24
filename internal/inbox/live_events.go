@@ -26,7 +26,7 @@ type LiveEvents struct {
 	loginID string
 	log     zerolog.Logger
 	client  *whatsmeow.Client
-	push    *PushClient
+	sink    EventSink
 	options LiveEventOptions
 
 	groupMu         sync.Mutex
@@ -42,8 +42,8 @@ type LiveEventOptions struct {
 }
 
 // NewLiveEvents 绑定单个登录。异步群名查询使用调用方提供的运行时上下文。
-func NewLiveEvents(ctx context.Context, loginID string, log zerolog.Logger, client *whatsmeow.Client, push *PushClient, options LiveEventOptions) *LiveEvents {
-	return &LiveEvents{ctx: ctx, loginID: loginID, log: log, client: client, push: push, options: options}
+func NewLiveEvents(ctx context.Context, loginID string, log zerolog.Logger, client *whatsmeow.Client, sink EventSink, options LiveEventOptions) *LiveEvents {
+	return &LiveEvents{ctx: ctx, loginID: loginID, log: log, client: client, sink: sink, options: options}
 }
 
 // Handle 接收 WhatsMeow 原生事件，分别返回是否由 Inbox 消费和是否确认处理成功。
@@ -122,15 +122,15 @@ func (wa *LiveEvents) handleCall(ctx context.Context, group, sender, senderAlt t
 	return wa.Call(ctx, group, sender, id, callType, ts)
 }
 
-// Message 收件箱模式：实时消息推 im-router，不进 Matrix portal。
+// Message 收件箱模式：实时消息直接写入 Inbox，不进 Matrix portal。
 func (wa *LiveEvents) Message(ctx context.Context, evt *events.Message, parsedMessageType string) bool {
 	extracted := ExtractMessage(evt.Message, parsedMessageType)
 	if extracted.Skip {
 		return true
 	}
-	push := wa.push
-	if push == nil {
-		wa.log.Error().Msg("inbox mode enabled but push client is nil; dropping message (no Dendrite fallback)")
+	sink := wa.sink
+	if sink == nil {
+		wa.log.Error().Msg("Inbox 数据库写入器未配置，消息已丢弃")
 		return true
 	}
 	payload := MessageEvent{
@@ -172,14 +172,11 @@ func (wa *LiveEvents) Message(ctx context.Context, evt *events.Message, parsedMe
 			MediaType:        extracted.MediaType,
 		}
 	}
-	if err := push.PushMessage(ctx, payload); err != nil {
-		wa.log.Err(err).
+	if err := sink.InsertMessage(ctx, payload); err != nil {
+		wa.log.Error().Err(err).
 			Str("message_id", evt.Info.ID).
 			Stringer("chat_jid", evt.Info.Chat).
-			Msg("Failed to push WhatsApp message to inbox")
-		// 返回 false：SynchronousAck 不会发送已收回执，WhatsApp 会重投。
-		// 若这里返回 true，部署窗口里 router 尚未监听或正在迁移时，消息被确认后永久丢失。
-		return false
+			Msg("WhatsApp 消息写入 Inbox 失败，消息已丢弃")
 	}
 	return true
 }
@@ -189,9 +186,9 @@ func (wa *LiveEvents) Call(ctx context.Context, group, sender types.JID, id, cal
 	if time.Since(ts) > CallEventMaxAge {
 		return true
 	}
-	push := wa.push
-	if push == nil {
-		wa.log.Error().Msg("inbox mode enabled but push client is nil; dropping call event")
+	sink := wa.sink
+	if sink == nil {
+		wa.log.Error().Msg("Inbox 数据库写入器未配置，通话事件已丢弃")
 		return true
 	}
 	chat := group
@@ -212,10 +209,8 @@ func (wa *LiveEvents) Call(ctx context.Context, group, sender types.JID, id, cal
 		Body:       body,
 		SentAt:     ts.UTC().Format(time.RFC3339Nano),
 	}
-	if err := push.PushMessage(ctx, payload); err != nil {
-		wa.log.Err(err).Str("call_id", id).Msg("Failed to push call event to inbox")
-		// 与消息相同：推送失败不确认，留给 WhatsApp 重投。
-		return false
+	if err := sink.InsertMessage(ctx, payload); err != nil {
+		wa.log.Error().Err(err).Str("call_id", id).Msg("通话事件写入 Inbox 失败，事件已丢弃")
 	}
 	return true
 }
@@ -227,16 +222,16 @@ func (wa *LiveEvents) GroupName(ctx context.Context, chatJID types.JID, groupNam
 		return true
 	}
 	wa.rememberInboxGroupName(chatJID, groupName)
-	push := wa.push
-	if push == nil {
+	sink := wa.sink
+	if sink == nil {
 		return true
 	}
-	if err := push.PushChatName(ctx, ChatNameEvent{
+	if err := sink.UpdateChatName(ctx, ChatNameEvent{
 		LoginID:   wa.loginID,
 		ChatID:    chatJID.String(),
 		GroupName: groupName,
 	}); err != nil {
-		wa.log.Err(err).Stringer("chat_jid", chatJID).Msg("Failed to push group name to inbox")
+		wa.log.Error().Err(err).Stringer("chat_jid", chatJID).Msg("群名写入 Inbox 失败")
 	}
 	return true
 }
@@ -316,8 +311,8 @@ func (wa *LiveEvents) fetchAndPushInboxGroupName(chatJID types.JID) {
 		wa.groupMu.Unlock()
 	}()
 
-	push := wa.push
-	if push == nil {
+	sink := wa.sink
+	if sink == nil {
 		wa.markInboxGroupNameLookupTempFail(chatJID)
 		return
 	}
@@ -325,7 +320,7 @@ func (wa *LiveEvents) fetchAndPushInboxGroupName(chatJID types.JID) {
 	ctx, cancel := context.WithTimeout(wa.ctx, 30*time.Second)
 	defer cancel()
 
-	lookup, err := push.LookupChatName(ctx, wa.loginID, chatJID.String())
+	lookup, err := sink.LookupChatName(ctx, wa.loginID, chatJID.String())
 	if err != nil {
 		wa.log.Warn().Err(err).Stringer("chat_jid", chatJID).
 			Msg("Failed to lookup inbox group name from router; skip WhatsApp fetch this round")
@@ -365,11 +360,11 @@ func (wa *LiveEvents) fetchAndPushInboxGroupName(chatJID types.JID) {
 // persistInboxGroupNameTerminal 将空名终态写入 Router，并缓存到进程内。
 func (wa *LiveEvents) persistInboxGroupNameTerminal(ctx context.Context, chatJID types.JID) {
 	wa.rememberInboxGroupName(chatJID, "")
-	push := wa.push
-	if push == nil {
+	sink := wa.sink
+	if sink == nil {
 		return
 	}
-	if err := push.PushChatName(ctx, ChatNameEvent{
+	if err := sink.UpdateChatName(ctx, ChatNameEvent{
 		LoginID:   wa.loginID,
 		ChatID:    chatJID.String(),
 		GroupName: "",

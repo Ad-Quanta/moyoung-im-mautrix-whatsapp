@@ -34,14 +34,12 @@ bridge:
     "*": user
 network:
   os_name: Chrome
-  initial_auto_reconnect: true
   inbox:
-    push_url: http://im-router:8080/internal/whatsapp/events
+    schema: whatsapp_inbox
 `), 0600))
 	cfg, err := loadInboxConfig(path)
 	require.NoError(t, err)
 	require.Equal(t, "127.0.0.1:29318", cfg.Listen)
-	require.True(t, cfg.Network.InitialAutoReconnect)
 	allowed, max := cfg.loginPermission("@binding_test:localhost")
 	require.True(t, allowed)
 	require.Zero(t, max)

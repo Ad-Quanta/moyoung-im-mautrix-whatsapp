@@ -98,6 +98,17 @@ type Pairing struct {
 
 	closed         atomic.Bool
 	eventHandlerID uint32
+	acquireSlot    func(context.Context) error
+	releaseSlot    func()
+	slotAcquired   bool
+}
+
+// SetConnectionSlot 为配对连接配置独立名额，避免后台恢复账号占满全部连接资源。
+func (wl *Pairing) SetConnectionSlot(acquire func(context.Context) error, release func()) {
+	wl.clientLock.Lock()
+	defer wl.clientLock.Unlock()
+	wl.acquireSlot = acquire
+	wl.releaseSlot = release
 }
 
 // NewPairing 由调用方提供设备存储和网络配置，配对过程无需桥用户对象。
@@ -111,21 +122,47 @@ func NewPairing(phoneCode bool, log zerolog.Logger, newDevice func() *store.Devi
 
 func (wl *Pairing) startClient(ctx context.Context, transport http.RoundTripper) error {
 	wl.clientLock.Lock()
-	defer wl.clientLock.Unlock()
 	if wl.closed.Load() {
+		wl.clientLock.Unlock()
 		return context.Canceled
 	}
+	acquire, release := wl.acquireSlot, wl.releaseSlot
+	wl.clientLock.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if acquire != nil {
+		if err := acquire(ctx); err != nil {
+			return err
+		}
+	}
+
+	wl.clientLock.Lock()
+	defer wl.clientLock.Unlock()
+	if wl.closed.Load() {
+		if release != nil {
+			release()
+		}
+		return context.Canceled
+	}
 	if wl.client != nil {
+		if release != nil {
+			release()
+		}
 		return errors.New("WhatsApp pairing has already started")
+	}
+	if release != nil {
+		wl.slotAcquired = true
 	}
 	client := whatsmeow.NewClient(wl.newDevice(), waLog.Zerolog(wl.Log))
 	client.EnableAutoReconnect = false
 	client.DisableLoginAutoReconnect = true
 	if wl.configureClient != nil {
 		if err := wl.configureClient(ctx, client); err != nil {
+			if wl.slotAcquired && release != nil {
+				wl.slotAcquired = false
+				release()
+			}
 			return err
 		}
 	}
@@ -495,5 +532,9 @@ func (wl *Pairing) Cancel() {
 		cancel()
 		client.RemoveEventHandler(handlerID)
 		client.Disconnect()
+	}
+	if wl.slotAcquired && wl.releaseSlot != nil {
+		wl.slotAcquired = false
+		wl.releaseSlot()
 	}
 }

@@ -1,6 +1,6 @@
 # WhatsApp Inbox
 
-独立连接 WhatsApp，将实时消息推送给 Router。服务通过独立 HTTP 监听提供登录、联系人、发送、媒体下载和注销。当前命令保留 `mautrix-whatsapp` 文件名，以兼容现有 Compose 服务名。
+独立连接 WhatsApp，将解析后的实时消息直接写入 Router 使用的 Inbox 数据库。服务通过独立 HTTP 监听提供登录、联系人、发送、媒体下载和注销。当前命令保留 `mautrix-whatsapp` 文件名，以兼容现有 Compose 服务名。
 
 ## 启动与构建
 
@@ -9,7 +9,7 @@ go build ./cmd/mautrix-whatsapp
 ./mautrix-whatsapp -config /data/config.yaml
 ```
 
-在配置中填写 `listen`、`database.schema` 和 `network.inbox.push_url`。数据库连接来自 `DB_DSN`。`GET /health` 用于健康检查。Router 继续使用 `/_matrix/provision/v3` 路径和既有绑定键。启动时不加载 Matrix registration。
+在配置中填写 `listen`、`database.schema` 和 `network.inbox.schema`。数据库连接来自 `DB_DSN`。`GET /health` 用于健康检查。Router 继续使用 `/_matrix/provision/v3` 路径和既有绑定键。启动时不加载 Matrix registration。
 
 ## 数据库
 
