@@ -119,13 +119,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.recoveryQueue = make(chan *session, len(records)+concurrency)
 	m.pairingGate = make(chan struct{}, m.config.PairingConcurrency)
-	for i := 0; i < concurrency; i++ {
-		m.recoveryWG.Add(1)
-		go m.recoveryWorker()
-	}
 	for _, record := range records {
 		s := newSession(record)
+		m.mu.Lock()
 		m.sessions[record.ID] = s
+		m.mu.Unlock()
 		if jid := devices[record.ID]; jid != "" && jid == inboxsession.DeviceJID(record.ID, s.metadata.WADeviceID).String() {
 			s.setState(StateLoggedOut, "wa-cleanup-pending")
 		} else {
@@ -133,6 +131,11 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}
 	m.started = true
+	// 先填充会话表，再启动恢复 worker，避免 worker 读 map 与启动写入并发。
+	for i := 0; i < concurrency; i++ {
+		m.recoveryWG.Add(1)
+		go m.recoveryWorker()
+	}
 	return nil
 }
 
@@ -141,7 +144,13 @@ func (m *Manager) Stop() {
 	m.cancel()
 	m.life.Lock()
 	defer m.life.Unlock()
+	m.mu.RLock()
+	sessions := make([]*session, 0, len(m.sessions))
 	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.RUnlock()
+	for _, s := range sessions {
 		s.stop()
 	}
 	m.recoveryWG.Wait()

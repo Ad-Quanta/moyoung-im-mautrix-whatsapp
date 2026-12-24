@@ -347,12 +347,22 @@ func (s *session) handleEvent(m *Manager, ctx context.Context, run *connection, 
 			run.cancel()
 			go m.cleanupLoggedOut(s, run)
 		}
-	case *events.Disconnected, *events.KeepAliveTimeout:
+	case *events.Disconnected:
 		current := s.state.Load()
 		if current.StateEvent == StateConnected || current.StateEvent == StateConnecting {
 			s.state.CompareAndSwap(current, &Status{StateEvent: StateTransientDisconnect, Error: "wa-disconnected", Timestamp: time.Now().Unix()})
 		}
 		m.scheduleReconnect(s, 2*time.Second)
+	case *events.KeepAliveTimeout:
+		current := s.state.Load()
+		if current.StateEvent == StateConnected || current.StateEvent == StateConnecting {
+			s.state.CompareAndSwap(current, &Status{StateEvent: StateTransientDisconnect, Error: "wa-keepalive-timeout", Timestamp: time.Now().Unix()})
+		}
+		// 单次 ping 超时不代表连接已死，whatsmeow 本身允许短暂丢包后恢复；
+		// 只有连续失败或超过强制重连阈值才断开，否则每次 20-30 秒的抖动都会引发全量重连风暴。
+		if evt.ErrorCount >= 3 || time.Since(evt.LastSuccess) >= whatsmeow.KeepAliveMaxFailTime {
+			m.scheduleReconnect(s, 2*time.Second)
+		}
 	case *events.StreamReplaced:
 		s.setState(StateUnknownError, "wa-stream-replaced")
 		m.scheduleReconnect(s, 2*time.Second)
