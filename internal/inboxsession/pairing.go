@@ -181,7 +181,7 @@ const LoginConnectWait = 30 * time.Second
 const LoginPairPhoneWait = 30 * time.Second
 
 // LoginQRWait 是二维码配对流程的最长等待时间，超时后自动释放配对连接名额。
-const LoginQRWait = time.Minute
+const LoginQRWait = 2 * time.Minute
 
 // Start 初始化配对客户端，并返回第一个扫码或手机号步骤。
 func (wl *Pairing) Start(ctx context.Context, overrideID string, transport http.RoundTripper) (*Step, error) {
@@ -271,7 +271,7 @@ func makeQRStep(qr string) *Step {
 	}
 }
 
-// qrIntervals 定义二维码有效期。当前业务只保留一个二维码，1 分钟未扫码就结束配对并释放名额。
+// qrIntervals 定义二维码有效期。当前业务只保留一个二维码，2 分钟未扫码就结束配对并释放名额。
 const qrValidityDuration = LoginQRWait
 
 var qrIntervals = []time.Duration{qrValidityDuration}
@@ -540,7 +540,7 @@ func (wl *Pairing) armQRExpiryTimer() {
 	}
 	wl.qrExpiryTimer = time.AfterFunc(qrValidityDuration, func() {
 		if !wl.closed.Load() {
-			wl.Log.Warn().Msg("QR 未扫码超过 1 分钟，自动释放配对连接")
+			wl.Log.Warn().Msg("QR 未扫码超过 2 分钟，自动释放配对连接")
 			wl.Cancel()
 		}
 	})

@@ -66,10 +66,14 @@ func TestPairingQRRotationAndComplete(t *testing.T) {
 	}
 }
 
-// 二维码超过 1 分钟未扫码后必须失效，避免长期占用配对连接名额。
-func TestQRExpiresAfterOneMinute(t *testing.T) {
+// 二维码超过 2 分钟未扫码后必须失效，避免长期占用配对连接名额。
+func TestQRExpiresAfterTwoMinutes(t *testing.T) {
 	pairing := NewPairing(false, zerolog.Nop(), nil, nil)
-	pairing.StartTime = time.Now().Add(-time.Minute - time.Second)
+	pairing.StartTime = time.Now().Add(-90 * time.Second)
+	if index, _ := pairing.getQRIndex(); index < 0 {
+		t.Fatalf("2 分钟内二维码不应过期，index=%d", index)
+	}
+	pairing.StartTime = time.Now().Add(-2*time.Minute - time.Second)
 	if index, _ := pairing.getQRIndex(); index >= 0 {
 		t.Fatalf("过期二维码仍可用，index=%d", index)
 	}

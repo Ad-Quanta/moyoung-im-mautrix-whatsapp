@@ -97,7 +97,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	}
 	loginTimeout := 30 * time.Minute
 	if flowID == inboxsession.LoginFlowIDQR {
-		// 二维码只保留 1 分钟，超时后立即释放配对连接和服务端 attempt。
+		// 二维码只保留 2 分钟，超时后立即释放配对连接和服务端 attempt。
 		loginTimeout = inboxsession.LoginQRWait
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), loginTimeout)
