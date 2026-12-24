@@ -342,8 +342,11 @@ func (s *session) handleEvent(m *Manager, ctx context.Context, run *connection, 
 			s.setState(StateConnected, "")
 		}
 	case *events.LoggedOut:
-		s.setState(StateBadCredentials, "wa-logged-out")
-		run.cancel()
+		// 401/LoggedOut 是认证失效的终态，不能按普通断线重新入队。
+		if s.markLoggedOut() {
+			run.cancel()
+			go m.cleanupLoggedOut(s, run)
+		}
 	case *events.Disconnected, *events.KeepAliveTimeout:
 		current := s.state.Load()
 		if current.StateEvent == StateConnected || current.StateEvent == StateConnecting {
@@ -369,6 +372,43 @@ func (s *session) handleEvent(m *Manager, ctx context.Context, run *connection, 
 		}
 	}
 	return true
+}
+
+// markLoggedOut 标记认证失效，返回 false 表示已经启动过清理，避免重复处理。
+func (s *session) markLoggedOut() bool {
+	if !s.autoLogoutStarted.CompareAndSwap(false, true) {
+		return false
+	}
+	s.setState(StateLoggedOut, "wa-logged-out")
+	return true
+}
+
+// cleanupLoggedOut 在连接上下文取消后使用独立上下文清理失效账号。
+// WhatsMeow 收到 401 后会先取消连接上下文，不能复用该上下文执行数据库删除。
+func (m *Manager) cleanupLoggedOut(s *session, run *connection) {
+	if run != nil {
+		<-run.dialDone
+	}
+	if current := m.get(s.record.ID); current != s {
+		return
+	}
+	s.stop()
+	s.setState(StateLoggedOut, "wa-logged-out")
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(m.ctx), 30*time.Second)
+	defer cancel()
+	deviceJID := ""
+	if s.metadata.WADeviceID != 0 {
+		deviceJID = inboxsession.DeviceJID(s.record.ID, s.metadata.WADeviceID).String()
+	}
+	if err := m.deleteLocalAccount(ctx, s.record.Owner, s.record.ID, deviceJID); err != nil {
+		m.log.Error().Err(err).Str("login_id", s.record.ID).Msg("WhatsApp 401 后清理本地登录状态失败")
+		return
+	}
+	m.mu.Lock()
+	delete(m.sessions, s.record.ID)
+	m.mu.Unlock()
+	m.log.Warn().Str("login_id", s.record.ID).Msg("WhatsApp 登录状态失效，已清理本地会话，等待重新扫码")
 }
 
 func (s *session) stop() {
