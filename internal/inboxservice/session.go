@@ -218,7 +218,13 @@ func (m *Manager) dial(s *session, run *connection) {
 	}
 	lid := device.GetLID().ToNonAD()
 	run.ownLID.Store(&lid)
-	run.live = inbox.NewLiveEvents(run.ctx, s.record.ID, log, client, m.sink, m.config.LiveEvents)
+	bindingID, ok := inboxsession.BindingIDFromOwner(s.record.Owner)
+	if !ok {
+		log.Error().Str("owner", s.record.Owner).Msg("无法解析 Inbox binding_id，停止注册消息写入器")
+		m.recordConnectFailure(s, run, errors.New("invalid inbox binding owner"), "wa-invalid-binding-owner")
+		return
+	}
+	run.live = inbox.NewLiveEvents(run.ctx, s.record.ID, bindingID, log, client, m.sink, m.config.LiveEvents)
 	run.media = inbox.NewMediaRetry(run.ctx, client, func(jid types.JID) bool {
 		jid = jid.ToNonAD()
 		return !jid.IsEmpty() && (jid == ownJID.ToNonAD() || jid == *run.ownLID.Load() || slices.Contains(s.metadata.PreviousOwnLIDs, jid))

@@ -5,6 +5,8 @@ import "context"
 
 // MessageEvent 是 WhatsApp 解析后的 Inbox 业务消息。密钥字段仅在数据库内部使用。
 type MessageEvent struct {
+	// BindingID 是 Router 收件箱使用的绑定 UUID。
+	BindingID  string        `json:"binding_id,omitempty"`
 	LoginID    string        `json:"login_id"`
 	ChatID     string        `json:"chat_id"`
 	ExternalID string        `json:"external_id"`
@@ -34,6 +36,8 @@ type MessageMedia struct {
 
 // ChatNameEvent 仅更新 Inbox 群正式名称，不写消息行。group_name 为空表示空名终态。
 type ChatNameEvent struct {
+	// BindingID 是 Router 收件箱使用的绑定 UUID。
+	BindingID string `json:"binding_id,omitempty"`
 	LoginID   string `json:"login_id"`
 	ChatID    string `json:"chat_id"`
 	GroupName string `json:"group_name"`

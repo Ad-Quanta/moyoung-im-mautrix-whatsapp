@@ -64,7 +64,7 @@ func (s *DatabaseSink) InsertMessage(ctx context.Context, evt MessageEvent) erro
 					id, binding_id, platform, mime_type, size, width, height, duration_ms, filename,
 					direct_path, media_key, file_sha256, file_enc_sha256, media_type
 				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, s.schema),
-				mediaID, evt.LoginID, PlatformWhatsApp, media.MimeType, media.Size, media.Width, media.Height,
+				mediaID, evt.BindingID, PlatformWhatsApp, media.MimeType, media.Size, media.Width, media.Height,
 				media.DurationMs, media.Filename, media.DirectPath, mediaKey, fileSHA, fileEncSHA, media.MediaType,
 			); err != nil {
 				return fmt.Errorf("写入 Inbox 媒体失败: %w", err)
@@ -72,9 +72,9 @@ func (s *DatabaseSink) InsertMessage(ctx context.Context, evt MessageEvent) erro
 		}
 		var args []any
 		if hasMedia {
-			args = []any{uuid.New(), evt.LoginID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), mediaID}
+			args = []any{uuid.New(), evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), mediaID}
 		} else {
-			args = []any{uuid.New(), evt.LoginID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), nil}
+			args = []any{uuid.New(), evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), nil}
 		}
 		result, err := s.db.Exec(tx, fmt.Sprintf(`
 			INSERT INTO %s.inbox_messages (
@@ -96,7 +96,7 @@ func (s *DatabaseSink) InsertMessage(ctx context.Context, evt MessageEvent) erro
 				INSERT INTO %s.inbox_chats (binding_id, platform, chat_id, group_name, updated_at)
 				VALUES ($1,$2,$3,$4,NOW())
 				ON CONFLICT (binding_id, platform, chat_id)
-				DO UPDATE SET group_name=EXCLUDED.group_name, updated_at=NOW()`, s.schema), evt.LoginID, PlatformWhatsApp, evt.ChatID, evt.GroupName); err != nil {
+				DO UPDATE SET group_name=EXCLUDED.group_name, updated_at=NOW()`, s.schema), evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.GroupName); err != nil {
 				return fmt.Errorf("更新 Inbox 群名失败: %w", err)
 			}
 		}
@@ -113,7 +113,7 @@ func (s *DatabaseSink) UpdateChatName(ctx context.Context, evt ChatNameEvent) er
 		INSERT INTO %s.inbox_chats (binding_id, platform, chat_id, group_name, updated_at)
 		VALUES ($1,$2,$3,$4,NOW())
 		ON CONFLICT (binding_id, platform, chat_id)
-		DO UPDATE SET group_name=EXCLUDED.group_name, updated_at=NOW()`, s.schema), evt.LoginID, PlatformWhatsApp, evt.ChatID, evt.GroupName)
+		DO UPDATE SET group_name=EXCLUDED.group_name, updated_at=NOW()`, s.schema), evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.GroupName)
 	return err
 }
 

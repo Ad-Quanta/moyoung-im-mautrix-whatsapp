@@ -2,6 +2,8 @@ package inboxsession
 
 import (
 	"fmt"
+
+	"github.com/google/uuid"
 	"regexp"
 	"strings"
 )
@@ -30,4 +32,19 @@ func NormalizeBindingKey(raw string) (string, error) {
 		return raw, nil
 	}
 	return "", fmt.Errorf("provision user_id 不是收件箱绑定键")
+}
+
+// BindingIDFromOwner 提取 Router 收件箱使用的绑定 UUID。新格式为 wa-bind:<uuid>。
+func BindingIDFromOwner(owner string) (string, bool) {
+	owner = strings.TrimSpace(owner)
+	const prefix = "wa-bind:"
+	if !strings.HasPrefix(strings.ToLower(owner), prefix) {
+		return "", false
+	}
+	id := strings.TrimSpace(owner[len(prefix):])
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return "", false
+	}
+	return parsed.String(), true
 }

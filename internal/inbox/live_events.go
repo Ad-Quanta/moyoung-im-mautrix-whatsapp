@@ -22,12 +22,13 @@ const CallEventMaxAge = 15 * time.Minute
 
 // LiveEvents 为单个 WhatsApp 登录推送实时事件，并维护该登录的群名缓存。
 type LiveEvents struct {
-	ctx     context.Context
-	loginID string
-	log     zerolog.Logger
-	client  *whatsmeow.Client
-	sink    EventSink
-	options LiveEventOptions
+	ctx       context.Context
+	loginID   string
+	bindingID string
+	log       zerolog.Logger
+	client    *whatsmeow.Client
+	sink      EventSink
+	options   LiveEventOptions
 
 	groupMu         sync.Mutex
 	groupNames      map[string]string
@@ -42,8 +43,8 @@ type LiveEventOptions struct {
 }
 
 // NewLiveEvents 绑定单个登录。异步群名查询使用调用方提供的运行时上下文。
-func NewLiveEvents(ctx context.Context, loginID string, log zerolog.Logger, client *whatsmeow.Client, sink EventSink, options LiveEventOptions) *LiveEvents {
-	return &LiveEvents{ctx: ctx, loginID: loginID, log: log, client: client, sink: sink, options: options}
+func NewLiveEvents(ctx context.Context, loginID, bindingID string, log zerolog.Logger, client *whatsmeow.Client, sink EventSink, options LiveEventOptions) *LiveEvents {
+	return &LiveEvents{ctx: ctx, loginID: loginID, bindingID: bindingID, log: log, client: client, sink: sink, options: options}
 }
 
 // Handle 接收 WhatsMeow 原生事件，分别返回是否由 Inbox 消费和是否确认处理成功。
@@ -135,6 +136,7 @@ func (wa *LiveEvents) Message(ctx context.Context, evt *events.Message, parsedMe
 	}
 	payload := MessageEvent{
 		LoginID:    wa.loginID,
+		BindingID:  wa.bindingID,
 		ChatID:     evt.Info.Chat.String(),
 		ExternalID: evt.Info.ID,
 		Direction:  Direction(evt.Info),
@@ -201,6 +203,7 @@ func (wa *LiveEvents) Call(ctx context.Context, group, sender types.JID, id, cal
 	}
 	payload := MessageEvent{
 		LoginID:    wa.loginID,
+		BindingID:  wa.bindingID,
 		ChatID:     chat.String(),
 		ExternalID: id,
 		Direction:  "in",
@@ -228,6 +231,7 @@ func (wa *LiveEvents) GroupName(ctx context.Context, chatJID types.JID, groupNam
 	}
 	if err := sink.UpdateChatName(ctx, ChatNameEvent{
 		LoginID:   wa.loginID,
+		BindingID: wa.bindingID,
 		ChatID:    chatJID.String(),
 		GroupName: groupName,
 	}); err != nil {
@@ -320,7 +324,7 @@ func (wa *LiveEvents) fetchAndPushInboxGroupName(chatJID types.JID) {
 	ctx, cancel := context.WithTimeout(wa.ctx, 30*time.Second)
 	defer cancel()
 
-	lookup, err := sink.LookupChatName(ctx, wa.loginID, chatJID.String())
+	lookup, err := sink.LookupChatName(ctx, wa.bindingID, chatJID.String())
 	if err != nil {
 		wa.log.Warn().Err(err).Stringer("chat_jid", chatJID).
 			Msg("Failed to lookup inbox group name from router; skip WhatsApp fetch this round")
@@ -366,6 +370,7 @@ func (wa *LiveEvents) persistInboxGroupNameTerminal(ctx context.Context, chatJID
 	}
 	if err := sink.UpdateChatName(ctx, ChatNameEvent{
 		LoginID:   wa.loginID,
+		BindingID: wa.bindingID,
 		ChatID:    chatJID.String(),
 		GroupName: "",
 	}); err != nil {
