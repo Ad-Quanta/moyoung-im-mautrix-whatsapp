@@ -97,6 +97,7 @@ type Pairing struct {
 	ADVRotate *exsync.Event
 
 	closed         atomic.Bool
+	qrExpiryTimer  *time.Timer
 	eventHandlerID uint32
 	acquireSlot    func(context.Context) error
 	releaseSlot    func()
@@ -178,6 +179,9 @@ func (wl *Pairing) startClient(ctx context.Context, transport http.RoundTripper)
 
 const LoginConnectWait = 30 * time.Second
 const LoginPairPhoneWait = 30 * time.Second
+
+// LoginQRWait 是二维码配对流程的最长等待时间，超时后自动释放配对连接名额。
+const LoginQRWait = time.Minute
 
 // Start 初始化配对客户端，并返回第一个扫码或手机号步骤。
 func (wl *Pairing) Start(ctx context.Context, overrideID string, transport http.RoundTripper) (*Step, error) {
@@ -267,7 +271,10 @@ func makeQRStep(qr string) *Step {
 	}
 }
 
-var qrIntervals = []time.Duration{1 * time.Minute, 20 * time.Second, 20 * time.Second, 20 * time.Second, 20 * time.Second, 20 * time.Second}
+// qrIntervals 定义二维码有效期。当前业务只保留一个二维码，1 分钟未扫码就结束配对并释放名额。
+const qrValidityDuration = LoginQRWait
+
+var qrIntervals = []time.Duration{qrValidityDuration}
 
 func (wl *Pairing) getQRIndex() (currentIndex int, timeUntilNext time.Duration) {
 	wl.stateLock.Lock()
@@ -305,6 +312,7 @@ func (wl *Pairing) handleEvent(rawEvt any) {
 		wl.Log.Debug().Int("code_count", len(evt.Codes)).Msg("Received QR codes")
 		wl.QRs = append([]string(nil), evt.Codes...)
 		wl.StartTime = time.Now()
+		wl.armQRExpiryTimer()
 		wl.WaitForQRs.Set()
 		return
 	case *events.RotateADVSecret:
@@ -519,6 +527,26 @@ func (wl *Pairing) Client() *whatsmeow.Client {
 	return wl.client
 }
 
+// armQRExpiryTimer 在二维码生成后启动一次性失效定时器。
+// 即使客户端不再轮询登录步骤，也必须释放配对连接名额。
+func (wl *Pairing) armQRExpiryTimer() {
+	wl.clientLock.Lock()
+	if wl.closed.Load() {
+		wl.clientLock.Unlock()
+		return
+	}
+	if wl.qrExpiryTimer != nil {
+		wl.qrExpiryTimer.Stop()
+	}
+	wl.qrExpiryTimer = time.AfterFunc(qrValidityDuration, func() {
+		if !wl.closed.Load() {
+			wl.Log.Warn().Msg("QR 未扫码超过 1 分钟，自动释放配对连接")
+			wl.Cancel()
+		}
+	})
+	wl.clientLock.Unlock()
+}
+
 // Cancel 结束配对连接，可在初始化失败时或 HTTP 重复取消时调用。
 func (wl *Pairing) Cancel() {
 	wl.clientLock.Lock()
@@ -526,15 +554,21 @@ func (wl *Pairing) Cancel() {
 		wl.clientLock.Unlock()
 		return
 	}
+	if wl.qrExpiryTimer != nil {
+		wl.qrExpiryTimer.Stop()
+		wl.qrExpiryTimer = nil
+	}
 	client, handlerID, cancel := wl.client, wl.eventHandlerID, wl.cancelSocket
+	release := wl.releaseSlot
+	slotAcquired := wl.slotAcquired
+	wl.slotAcquired = false
 	wl.clientLock.Unlock()
 	if client != nil {
 		cancel()
 		client.RemoveEventHandler(handlerID)
 		client.Disconnect()
 	}
-	if wl.slotAcquired && wl.releaseSlot != nil {
-		wl.slotAcquired = false
-		wl.releaseSlot()
+	if slotAcquired && release != nil {
+		release()
 	}
 }

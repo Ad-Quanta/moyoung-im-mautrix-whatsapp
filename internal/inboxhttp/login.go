@@ -95,7 +95,12 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		loginError(w, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Minute)
+	loginTimeout := 30 * time.Minute
+	if flowID == inboxsession.LoginFlowIDQR {
+		// 二维码只保留 1 分钟，超时后立即释放配对连接和服务端 attempt。
+		loginTimeout = inboxsession.LoginQRWait
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), loginTimeout)
 	p := &attempt{owner: key, override: override, pairing: pairing, ctx: ctx, cancel: cancel}
 	id := uuid.NewString()
 	stop := context.AfterFunc(r.Context(), cancel)

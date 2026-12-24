@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
@@ -62,5 +63,14 @@ func TestPairingQRRotationAndComplete(t *testing.T) {
 	}
 	if step.Type != StepComplete || step.Success.ID != jid || step.Success.ID.Server != types.DefaultUserServer {
 		t.Fatalf("unexpected completion step: %+v", step)
+	}
+}
+
+// 二维码超过 1 分钟未扫码后必须失效，避免长期占用配对连接名额。
+func TestQRExpiresAfterOneMinute(t *testing.T) {
+	pairing := NewPairing(false, zerolog.Nop(), nil, nil)
+	pairing.StartTime = time.Now().Add(-time.Minute - time.Second)
+	if index, _ := pairing.getQRIndex(); index >= 0 {
+		t.Fatalf("过期二维码仍可用，index=%d", index)
 	}
 }
