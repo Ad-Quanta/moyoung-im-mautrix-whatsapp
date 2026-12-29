@@ -33,17 +33,18 @@ func NewDatabaseSink(db *dbutil.Database, schema string) (*DatabaseSink, error) 
 }
 
 // InsertMessage 将消息和媒体元数据在同一个事务中写入 Inbox，重复消息由唯一键忽略。
-func (s *DatabaseSink) InsertMessage(ctx context.Context, evt MessageEvent) error {
+func (s *DatabaseSink) InsertMessage(ctx context.Context, evt MessageEvent) (InsertMessageResult, error) {
 	if s == nil || s.db == nil {
-		return fmt.Errorf("Inbox 数据库写入器未配置")
+		return InsertMessageResult{}, fmt.Errorf("Inbox 数据库写入器未配置")
 	}
 	sentAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(evt.SentAt))
 	if err != nil {
-		return fmt.Errorf("解析消息时间失败: %w", err)
+		return InsertMessageResult{}, fmt.Errorf("解析消息时间失败: %w", err)
 	}
 	mediaID := uuid.Nil
+	messageID := uuid.New()
 	hasMedia := evt.Media != nil
-	return s.db.DoTxn(ctx, nil, func(tx context.Context) error {
+	err = s.db.DoTxn(ctx, nil, func(tx context.Context) error {
 		if hasMedia {
 			mediaID = uuid.New()
 			media := evt.Media
@@ -72,9 +73,9 @@ func (s *DatabaseSink) InsertMessage(ctx context.Context, evt MessageEvent) erro
 		}
 		var args []any
 		if hasMedia {
-			args = []any{uuid.New(), evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), mediaID}
+			args = []any{messageID, evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), mediaID}
 		} else {
-			args = []any{uuid.New(), evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), nil}
+			args = []any{messageID, evt.BindingID, PlatformWhatsApp, evt.ChatID, evt.ExternalID, evt.Direction, evt.SenderID, evt.MsgKind, evt.Body, sentAt.UTC(), nil}
 		}
 		result, err := s.db.Exec(tx, fmt.Sprintf(`
 			INSERT INTO %s.inbox_messages (
@@ -102,6 +103,18 @@ func (s *DatabaseSink) InsertMessage(ctx context.Context, evt MessageEvent) erro
 		}
 		return nil
 	})
+	if err != nil {
+		return InsertMessageResult{}, err
+	}
+	// INSERT ... ON CONFLICT 不返回已有主键，因此统一查询最终行，确保发送响应和事件回显使用同一 Inbox ID。
+	var storedMediaID *uuid.UUID
+	if err = s.db.QueryRow(ctx, fmt.Sprintf(`SELECT id, media_id FROM %s.inbox_messages WHERE binding_id=$1 AND platform=$2 AND external_id=$3`, s.schema), evt.BindingID, PlatformWhatsApp, evt.ExternalID).Scan(&messageID, &storedMediaID); err != nil {
+		return InsertMessageResult{}, fmt.Errorf("查询已写入 Inbox 消息失败: %w", err)
+	}
+	if storedMediaID != nil {
+		mediaID = *storedMediaID
+	}
+	return InsertMessageResult{MessageID: messageID, MediaID: mediaID}, nil
 }
 
 // UpdateChatName 更新 Inbox 中的群名缓存，不经过 im-router HTTP 接口。

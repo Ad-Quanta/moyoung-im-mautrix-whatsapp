@@ -1,7 +1,11 @@
 // Package inbox 定义 WhatsApp 实时消息及其与 Router 的数据协议。
 package inbox
 
-import "context"
+import (
+	"context"
+
+	"github.com/google/uuid"
+)
 
 // MessageEvent 是 WhatsApp 解析后的 Inbox 业务消息。密钥字段仅在数据库内部使用。
 type MessageEvent struct {
@@ -64,8 +68,12 @@ type SendRequest struct {
 
 // SendResponse 返回 WhatsApp 消息 ID 与已上传媒体的下载元数据。
 type SendResponse struct {
-	OK            bool   `json:"ok"`
-	MessageID     string `json:"message_id"`
+	OK        bool   `json:"ok"`
+	MessageID string `json:"message_id"`
+	// MsgID 是 Inbox 内部消息 UUID，供 Router 统一作为 eventId 和 msgId。
+	MsgID string `json:"msg_id,omitempty"`
+	// MediaURI 是已写入 Inbox 的媒体 URI，发送响应可直接返回给手表。
+	MediaURI      string `json:"media_uri,omitempty"`
 	SenderID      string `json:"sender_id"`
 	Timestamp     string `json:"timestamp"`
 	DirectPath    string `json:"direct_path,omitempty"`
@@ -91,9 +99,15 @@ type DownloadRequest struct {
 	MimeType      string `json:"mime_type"`
 }
 
+// InsertMessageResult 是消息写入后的内部 ID 和可选媒体 ID。
+type InsertMessageResult struct {
+	MessageID uuid.UUID
+	MediaID   uuid.UUID
+}
+
 // EventSink 将 WhatsApp 解析后的事件写入 Inbox，或查询 Inbox 中的群名。
 type EventSink interface {
-	InsertMessage(context.Context, MessageEvent) error
+	InsertMessage(context.Context, MessageEvent) (InsertMessageResult, error)
 	UpdateChatName(context.Context, ChatNameEvent) error
 	LookupChatName(context.Context, string, string) (ChatNameLookup, error)
 }

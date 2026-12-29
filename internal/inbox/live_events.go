@@ -174,7 +174,7 @@ func (wa *LiveEvents) Message(ctx context.Context, evt *events.Message, parsedMe
 			MediaType:        extracted.MediaType,
 		}
 	}
-	if err := sink.InsertMessage(ctx, payload); err != nil {
+	if _, err := sink.InsertMessage(ctx, payload); err != nil {
 		wa.log.Error().Err(err).
 			Str("message_id", evt.Info.ID).
 			Stringer("chat_jid", evt.Info.Chat).
@@ -212,7 +212,7 @@ func (wa *LiveEvents) Call(ctx context.Context, group, sender types.JID, id, cal
 		Body:       body,
 		SentAt:     ts.UTC().Format(time.RFC3339Nano),
 	}
-	if err := sink.InsertMessage(ctx, payload); err != nil {
+	if _, err := sink.InsertMessage(ctx, payload); err != nil {
 		wa.log.Error().Err(err).Str("call_id", id).Msg("通话事件写入 Inbox 失败，事件已丢弃")
 	}
 	return true

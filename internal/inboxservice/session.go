@@ -465,7 +465,45 @@ func (m *Manager) withClient(ctx context.Context, owner, id string, fn func(cont
 func (m *Manager) Send(ctx context.Context, owner, id string, req inbox.SendRequest) (result *inbox.SendResponse, err error) {
 	err = m.withClient(ctx, owner, id, func(ctx context.Context, client *whatsmeow.Client, _ *inbox.MediaRetry) error {
 		result, err = inbox.Send(ctx, client, req)
-		return err
+		if err != nil {
+			return err
+		}
+		if m.sink == nil {
+			return errors.New("Inbox 写入器未配置，已发送消息无法确认入库")
+		}
+		bindingID, ok := inboxsession.BindingIDFromOwner(owner)
+		if !ok {
+			return errors.New("无法从 WhatsApp 所有者解析 Inbox binding_id")
+		}
+		evt := inbox.MessageEvent{
+			BindingID:  bindingID,
+			LoginID:    id,
+			ChatID:     req.ChatID,
+			ExternalID: result.MessageID,
+			Direction:  "out",
+			SenderID:   result.SenderID,
+			MsgKind:    req.Type,
+			Body:       req.Body,
+			SentAt:     result.Timestamp,
+		}
+		if result.DirectPath != "" {
+			evt.Media = &inbox.MessageMedia{
+				MimeType: result.MimeType, Size: int64(result.FileLength),
+				Width: req.Width, Height: req.Height, DurationMs: req.DurationMs,
+				Filename: req.Filename, DirectPath: result.DirectPath,
+				MediaKeyB64: result.MediaKey, FileSHA256B64: result.FileSHA256,
+				FileEncSHA256B64: result.FileEncSHA256, MediaType: result.MediaType,
+			}
+		}
+		stored, err := m.sink.InsertMessage(ctx, evt)
+		if err != nil {
+			return err
+		}
+		result.MsgID = stored.MessageID.String()
+		if stored.MediaID != uuid.Nil {
+			result.MediaURI = "inbox://whatsapp/" + stored.MediaID.String()
+		}
+		return nil
 	})
 	return
 }
