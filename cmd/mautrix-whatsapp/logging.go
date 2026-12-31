@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/zeroconfig"
@@ -19,7 +20,8 @@ import (
 //  2. 不调用 logger.Level()，否则 info/debug 日志在进入 writer 前就被丢弃，OTLP 无法收到全量日志；
 //  3. 只在 MultiLevelWriter 末尾追加一个 OTLP sink，避免多 writer 场景重复推送。
 func buildLogger(cfg zeroconfig.Config, rt *telemetry.Runtime) (*zerolog.Logger, error) {
-	if cfg.MinLevel != nil && *cfg.MinLevel == zerolog.Disabled {
+	localLevel := localLogLevelFromEnv()
+	if localLevel == zerolog.Disabled {
 		nop := zerolog.Nop()
 		return &nop, nil
 	}
@@ -30,10 +32,8 @@ func buildLogger(cfg zeroconfig.Config, rt *telemetry.Runtime) (*zerolog.Logger,
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse config for writer #%d: %w", i+1, err)
 		}
-		// 把全局 min_level 放到 writer 层：本地输出保持原有等级过滤。
-		if cfg.MinLevel != nil {
-			writer = zeroconfig.MinMaxLevelWriter(writer, *cfg.MinLevel, zerolog.NoLevel)
-		}
+		// 本地日志级别统一由根目录 .env 的 LOG_STDOUT_LEVEL 控制。
+		writer = zeroconfig.MinMaxLevelWriter(writer, localLevel, zerolog.NoLevel)
 		writers = append(writers, writer)
 	}
 	if sink := telemetry.NewZerologSink(rt); sink != nil {
@@ -64,10 +64,36 @@ func buildLogger(cfg zeroconfig.Config, rt *telemetry.Runtime) (*zerolog.Logger,
 
 // buildFallbackLogger 在配置未声明 writers 时复用原行为：写 stderr，并追加 OTLP 出口。
 func buildFallbackLogger(rt *telemetry.Runtime) *zerolog.Logger {
-	writers := []io.Writer{os.Stderr}
+	localLevel := localLogLevelFromEnv()
+	writer := zeroconfig.WriterConfig{Type: zeroconfig.WriterTypeStdout, Format: zeroconfig.LogFormatPrettyColored}
+	local, err := writer.Compile()
+	if err != nil {
+		local = os.Stdout
+	}
+	local = zeroconfig.MinMaxLevelWriter(local, localLevel, zerolog.NoLevel)
+	writers := []io.Writer{local}
 	if sink := telemetry.NewZerologSink(rt); sink != nil {
 		writers = append(writers, sink)
 	}
 	logger := zerolog.New(zerolog.MultiLevelWriter(writers...)).With().Timestamp().Logger()
 	return &logger
+}
+
+// localLogLevelFromEnv 统一读取根目录 .env 中的 LOG_STDOUT_LEVEL。
+// OTLP 使用 LOG_OTLP_LEVEL 单独过滤，两个出口互不影响。
+func localLogLevelFromEnv() zerolog.Level {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LOG_STDOUT_LEVEL"))) {
+	case "off", "none", "disabled":
+		return zerolog.Disabled
+	case "debug":
+		return zerolog.DebugLevel
+	case "warn", "warning":
+		return zerolog.WarnLevel
+	case "error":
+		return zerolog.ErrorLevel
+	case "", "info":
+		return zerolog.InfoLevel
+	default:
+		return zerolog.InfoLevel
+	}
 }

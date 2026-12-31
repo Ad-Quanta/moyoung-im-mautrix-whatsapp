@@ -151,6 +151,7 @@ func TestOTLPLogCarriesRequestIDFromContext(t *testing.T) {
 // TestLocalMinLevelDoesNotBlockOTLP 验证本地 writer 配置 error 级别时，
 // info 日志仍会按 LOG_OTLP_LEVEL 推送到 OTLP。
 func TestLocalMinLevelDoesNotBlockOTLP(t *testing.T) {
+	t.Setenv("LOG_STDOUT_LEVEL", "error")
 	collector, server := newOTLPTestCollector(t)
 	applyOTLPEnv(t, server.URL)
 	t.Setenv("LOG_OTLP_LEVEL", "info")

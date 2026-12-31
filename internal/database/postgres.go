@@ -13,12 +13,11 @@ import (
 	_ "github.com/lib/pq"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
-	"gopkg.in/yaml.v3"
 )
 
 // Open 创建并连接配置指定的 schema，连接信息统一从 DB_DSN 读取。
-func Open(ctx context.Context, path string, cfg dbutil.Config, log zerolog.Logger) (*dbutil.Database, error) {
-	schema, err := configuredDatabaseSchema(path)
+func Open(ctx context.Context, cfg dbutil.Config, schema string, log zerolog.Logger) (*dbutil.Database, error) {
+	schema, err := configuredDatabaseSchema(schema)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +30,7 @@ func Open(ctx context.Context, path string, cfg dbutil.Config, log zerolog.Logge
 		return nil, fmt.Errorf("DB_DSN 查询参数无效")
 	}
 	if q.Has("search_path") {
-		return nil, fmt.Errorf("DB_DSN 不能包含 search_path，schema 必须写在 database.schema")
+		return nil, fmt.Errorf("DB_DSN 不能包含 search_path，schema 必须写在 WHATSAPP_BRIDGE_SCHEMA")
 	}
 	if err = ensureDatabaseSchema(ctx, u.String(), schema); err != nil {
 		return nil, err
@@ -43,31 +42,14 @@ func Open(ctx context.Context, path string, cfg dbutil.Config, log zerolog.Logge
 	return dbutil.NewFromConfig("", cfg, dbutil.ZeroLogger(log.With().Str("db_section", "main").Logger()))
 }
 
-// databaseSchemaFile 只读取配置中的 schema。dbutil 不认识该字段，不能从已解析结构取。
-type databaseSchemaFile struct {
-	Database struct {
-		Schema string `yaml:"schema"`
-	} `yaml:"database"`
-}
-
-func configuredDatabaseSchema(configPath string) (string, error) {
-	if strings.TrimSpace(configPath) == "" {
-		return "", fmt.Errorf("配置文件路径为空，无法读取 database.schema")
-	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return "", fmt.Errorf("读取配置中的 database.schema: %w", err)
-	}
-	var cfg databaseSchemaFile
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return "", fmt.Errorf("解析 database.schema: %w", err)
-	}
-	schema := strings.TrimSpace(cfg.Database.Schema)
-	if override := strings.TrimSpace(os.Getenv("WHATSAPP_BRIDGE_SCHEMA")); override != "" {
-		schema = override
+// configuredDatabaseSchema 只从根目录 .env 读取 WhatsApp bridge schema。`config.yaml` 已废弃。
+func configuredDatabaseSchema(override string) (string, error) {
+	schema := strings.TrimSpace(override)
+	if env := strings.TrimSpace(os.Getenv("WHATSAPP_BRIDGE_SCHEMA")); env != "" {
+		schema = env
 	}
 	if err := validateDatabaseSchema(schema); err != nil {
-		return "", fmt.Errorf("database.schema: %w", err)
+		return "", fmt.Errorf("WHATSAPP_BRIDGE_SCHEMA: %w", err)
 	}
 	return schema, nil
 }

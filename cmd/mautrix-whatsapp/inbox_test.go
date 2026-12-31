@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,28 +20,42 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // 验证独立入口读取已有配置，并强制保持 Inbox 的实时模式。
 func TestInboxConfig(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(`appservice:
-  hostname: 127.0.0.1
-  port: 29318
-bridge:
-  permissions:
-    "*": user
-network:
-  os_name: Chrome
-  inbox:
-    schema: whatsapp_inbox
-`), 0600))
-	cfg, err := loadInboxConfig(path)
+	t.Setenv("WHATSAPP_BRIDGE_SCHEMA", "whatsapp_bridge")
+	t.Setenv("WHATSAPP_INBOX_SCHEMA", "whatsapp_inbox")
+	cfg, err := loadInboxConfig()
 	require.NoError(t, err)
-	require.Equal(t, "127.0.0.1:29318", cfg.Listen)
+	require.Equal(t, "0.0.0.0:29318", cfg.Listen)
 	allowed, max := cfg.loginPermission("@binding_test:localhost")
 	require.True(t, allowed)
 	require.Zero(t, max)
+}
+
+// 验证后台恢复连接并发数可以由根目录 .env 调整。
+func TestRecoveryConnectConcurrencyEnvironmentOverride(t *testing.T) {
+	t.Setenv("WHATSAPP_RECOVERY_CONNECT_CONCURRENCY", "12")
+
+	cfg, err := loadInboxConfig()
+	require.NoError(t, err)
+	require.Equal(t, 12, cfg.Network.RecoveryConcurrency)
+}
+func TestContactNameUsesBusinessRule(t *testing.T) {
+	cfg := &inboxConfig{}
+	name, err := cfg.contactName(inboxservice.Contact{Phone: "+8613800138000", Info: types.ContactInfo{FullName: "张三", PushName: "Alice"}})
+	require.NoError(t, err)
+	require.Equal(t, "张三 (Alice) (WA)", name)
+
+	name, err = cfg.contactName(inboxservice.Contact{Phone: "+8613800138000", Info: types.ContactInfo{BusinessName: "ACME"}})
+	require.NoError(t, err)
+	require.Equal(t, "ACME (WA)", name)
+
+	name, err = cfg.contactName(inboxservice.Contact{})
+	require.NoError(t, err)
+	require.Equal(t, "Unknown user (WA)", name)
 }
 
 // 验证协议路由、绑定键校验和流程名称不依赖 Matrix 对象。

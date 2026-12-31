@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/Ad-Quanta/moyoung-im-mautrix-whatsapp/internal/inbox"
@@ -21,133 +19,140 @@ import (
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waWa6"
 	"go.mau.fi/whatsmeow/store"
-	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/zeroconfig"
-	"gopkg.in/yaml.v3"
 )
 
-// inboxConfig 读取已部署 YAML 中独立服务使用的字段。
-// databaseConfig 同时承载 dbutil 连接池配置和本项目使用的 schema 字段。
-type databaseConfig struct {
-	dbutil.Config `yaml:",inline"`
-	Schema        string `yaml:"schema"`
+const (
+	defaultWhatsAppListen = "0.0.0.0:29318"
+	defaultOSName         = "Chrome"
+	defaultBrowserName    = "chrome"
+	defaultInboxSchema    = "whatsapp_inbox"
+	defaultBridgeSchema   = "whatsapp_bridge"
+)
+
+// inboxConfig 是 WhatsApp 独立服务配置。部署参数统一来自根目录 .env，固定行为使用代码默认值。
+type inboxConfig struct {
+	Listen       string
+	Database     databaseConfig
+	Logging      zeroconfig.Config
+	Provisioning struct {
+		FailOnWebAuthn bool
+	}
+	Bridge struct {
+		Permissions map[string]loginPermission
+	}
+	Network networkConfig
 }
 
-type inboxConfig struct {
-	Listen     string `yaml:"listen"`
-	AppService struct {
-		Hostname string `yaml:"hostname"`
-		Port     uint16 `yaml:"port"`
-	} `yaml:"appservice"`
-	Database databaseConfig    `yaml:"database"`
-	Logging  zeroconfig.Config `yaml:"logging"`
-	// Provisioning 仅保留登录流程相关选项。
-	Provisioning struct {
-		FailOnWebAuthn bool `yaml:"fail_on_webauthn"`
-	} `yaml:"provisioning"`
-	Bridge struct {
-		Permissions map[string]loginPermission `yaml:"permissions"`
-	} `yaml:"bridge"`
-	Network         networkConfig `yaml:"network"`
-	contactTemplate *template.Template
+type databaseConfig struct {
+	dbutil.Config
+	Schema string
 }
 
 type networkConfig struct {
-	DisplayNameTemplate string `yaml:"displayname_template"`
-
-	OSName                string `yaml:"os_name"`
-	BrowserName           string `yaml:"browser_name"`
-	Proxy                 string `yaml:"proxy"`
-	GetProxyURL           string `yaml:"get_proxy_url"`
-	ProxyOnlyLogin        bool   `yaml:"proxy_only_login"`
-	EnableStatusBroadcast bool   `yaml:"enable_status_broadcast"`
-	UseRetryStore         bool   `yaml:"use_whatsapp_retry_store"`
-	ForceActiveReceipts   bool   `yaml:"force_active_delivery_receipts"`
-	RecoveryConcurrency   int    `yaml:"recovery_connect_concurrency"`
-	MaxConnectFailures    int    `yaml:"max_connect_failures_before_logout"`
-	PairingConcurrency    int    `yaml:"pairing_connect_concurrency"`
-	Inbox                 struct {
-		Schema string `yaml:"schema"`
-	} `yaml:"inbox"`
+	OSName                string
+	BrowserName           string
+	Proxy                 string
+	GetProxyURL           string
+	ProxyOnlyLogin        bool
+	EnableStatusBroadcast bool
+	UseRetryStore         bool
+	ForceActiveReceipts   bool
+	RecoveryConcurrency   int
+	MaxConnectFailures    int
+	PairingConcurrency    int
+	Inbox                 struct{ Schema string }
 }
 
 type loginPermission struct {
-	Login     bool `yaml:"login"`
-	MaxLogins int  `yaml:"max_logins"`
+	Login     bool
+	MaxLogins int
 }
 
-// UnmarshalYAML 保留命名权限、旧整数权限及单独配置登录上限的写法。
-func (p *loginPermission) UnmarshalYAML(node *yaml.Node) error {
-	switch node.Tag {
-	case "!!str":
-		switch strings.ToLower(node.Value) {
-		case "user", "admin":
-			p.Login = true
-		case "block", "relay", "commands":
-			p.Login = false
-		default:
-			return fmt.Errorf("无效的登录权限级别 %q", node.Value)
-		}
-		return nil
-	case "!!int":
-		var value int
-		if err := node.Decode(&value); err != nil {
-			return err
-		}
-		p.Login = value >= 10
-		return nil
-	default:
-		type rawPermission loginPermission
-		return node.Decode((*rawPermission)(p))
+// loadInboxConfig 从环境变量加载配置，保留 path 参数以兼容旧调用方，但不再读取 YAML 文件。
+func loadInboxConfig(_ ...string) (*inboxConfig, error) {
+	cfg := &inboxConfig{
+		Listen: defaultWhatsAppListen,
+		Network: networkConfig{
+			OSName:                defaultOSName,
+			BrowserName:           defaultBrowserName,
+			EnableStatusBroadcast: false,
+			UseRetryStore:         false,
+			ForceActiveReceipts:   false,
+			RecoveryConcurrency:   5,
+			MaxConnectFailures:    5,
+			PairingConcurrency:    100,
+		},
 	}
-}
-
-func loadInboxConfig(path string) (*inboxConfig, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	// 配置省略设备字段时，默认以 Chrome 名称和浏览器类型配对。严格拒绝程序未定义的字段，避免无效配置静默失效。
-	cfg := &inboxConfig{Network: networkConfig{OSName: "Chrome", BrowserName: "chrome", DisplayNameTemplate: `{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)`, EnableStatusBroadcast: false}}
-	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-	decoder.KnownFields(true)
-	if err = decoder.Decode(cfg); err != nil {
-		return nil, err
-	}
-	if cfg.Network.RecoveryConcurrency <= 0 {
-		cfg.Network.RecoveryConcurrency = 5
-	}
-	if cfg.Network.MaxConnectFailures <= 0 {
-		cfg.Network.MaxConnectFailures = 3
-	}
-	if cfg.Network.PairingConcurrency <= 0 {
-		cfg.Network.PairingConcurrency = 1
-	}
-	if strings.TrimSpace(cfg.Network.Inbox.Schema) == "" {
-		cfg.Network.Inbox.Schema = "whatsapp_inbox"
-	}
-	cfg.Listen = strings.TrimSpace(cfg.Listen)
-	if cfg.Listen == "" {
-		cfg.Listen = "0.0.0.0:29318"
-		if cfg.AppService.Port != 0 {
-			cfg.Listen = net.JoinHostPort(cfg.AppService.Hostname, strconv.Itoa(int(cfg.AppService.Port)))
-		}
-	}
-	cfg.contactTemplate, err = template.New("contact-name").Parse(cfg.Network.DisplayNameTemplate)
-	if err != nil {
-		return nil, fmt.Errorf("解析联系人名称模板: %w", err)
-	}
-	if _, err = cfg.contactName(inboxservice.Contact{}); err != nil {
+	cfg.Database.Schema = defaultBridgeSchema
+	cfg.Network.Inbox.Schema = defaultInboxSchema
+	cfg.Bridge.Permissions = map[string]loginPermission{"*": {Login: true}}
+	if err := applyEnvironmentOverrides(cfg); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// applyEnvironmentOverrides 从根目录 .env 读取可按部署环境调整的参数。
+func applyEnvironmentOverrides(cfg *inboxConfig) error {
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_RECOVERY_CONNECT_CONCURRENCY")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("WHATSAPP_RECOVERY_CONNECT_CONCURRENCY 无效: %w", err)
+		}
+		cfg.Network.RecoveryConcurrency = parsed
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_MAX_CONNECT_FAILURES_BEFORE_LOGOUT")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("WHATSAPP_MAX_CONNECT_FAILURES_BEFORE_LOGOUT 无效: %w", err)
+		}
+		cfg.Network.MaxConnectFailures = parsed
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_PAIRING_CONNECT_CONCURRENCY")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("WHATSAPP_PAIRING_CONNECT_CONCURRENCY 无效: %w", err)
+		}
+		cfg.Network.PairingConcurrency = parsed
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_INBOX_SCHEMA")); value != "" {
+		cfg.Network.Inbox.Schema = value
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_BRIDGE_SCHEMA")); value != "" {
+		cfg.Database.Schema = value
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_DB_MAX_OPEN_CONNS")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("WHATSAPP_DB_MAX_OPEN_CONNS 无效: %w", err)
+		}
+		cfg.Database.MaxOpenConns = parsed
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_DB_MAX_IDLE_CONNS")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("WHATSAPP_DB_MAX_IDLE_CONNS 无效: %w", err)
+		}
+		cfg.Database.MaxIdleConns = parsed
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_PROXY")); value != "" {
+		if _, err := url.Parse(value); err != nil {
+			return fmt.Errorf("WHATSAPP_PROXY 无效: %w", err)
+		}
+		cfg.Network.Proxy = value
+	}
+	if value := strings.TrimSpace(os.Getenv("WHATSAPP_GET_PROXY_URL")); value != "" {
+		cfg.Network.GetProxyURL = value
+	}
+	return nil
 }
 
 func (cfg *inboxConfig) httpConfig() inboxhttp.Config {
 	return inboxhttp.Config{FailOnWebAuthn: cfg.Provisioning.FailOnWebAuthn, LoginPermission: cfg.loginPermission, ContactName: cfg.contactName}
 }
 
-// contactName 沿用部署中的联系人备注和名称模板，也兼容旧模板字段。
+// contactName 按固定业务规则生成联系人名称，避免把展示逻辑放在部署配置中。
 func (cfg *inboxConfig) contactName(contact inboxservice.Contact) (string, error) {
 	info, phone := contact.Info, contact.Phone
 	if info.RedactedPhone == "" && phone != "" {
@@ -156,15 +161,26 @@ func (cfg *inboxConfig) contactName(contact inboxservice.Contact) (string, error
 			info.RedactedPhone = phone[:2] + strings.Repeat("∙", len(phone)-4) + phone[len(phone)-2:]
 		}
 	}
-	params := struct {
-		types.ContactInfo
-		Phone, JID, Notify, VName, Name, Short string
-	}{info, phone, phone, info.PushName, info.BusinessName, info.FullName, info.FirstName}
-	var out strings.Builder
-	if err := cfg.contactTemplate.Execute(&out, params); err != nil {
-		return "", fmt.Errorf("渲染联系人名称: %w", err)
+	if info.FullName != "" && info.PushName != "" && info.FullName != info.PushName {
+		return info.FullName + " (" + info.PushName + ") (WA)", nil
 	}
-	return out.String(), nil
+	name := info.FullName
+	if name == "" {
+		name = info.PushName
+	}
+	if name == "" {
+		name = info.BusinessName
+	}
+	if name == "" {
+		name = phone
+	}
+	if name == "" {
+		name = info.RedactedPhone
+	}
+	if name == "" {
+		name = "Unknown user"
+	}
+	return name + " (WA)", nil
 }
 
 func (cfg *inboxConfig) loginPermission(owner string) (bool, int) {

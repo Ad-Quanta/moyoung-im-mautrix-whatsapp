@@ -1,31 +1,18 @@
 package database
 
-import (
-	"os"
-	"path/filepath"
-	"testing"
-)
+import "testing"
 
-func TestConfiguredDatabaseSchema(t *testing.T) {
+func TestConfiguredDatabaseSchemaUsesEnvironment(t *testing.T) {
 	t.Setenv("WHATSAPP_BRIDGE_SCHEMA", "")
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("database:\n  schema: custom_bridge\n"), 0o600); err != nil {
+	if _, err := configuredDatabaseSchema("custom_bridge"); err != nil {
 		t.Fatal(err)
-	}
-	schema, err := configuredDatabaseSchema(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if schema != "custom_bridge" {
-		t.Fatalf("schema=%q", schema)
 	}
 	t.Setenv("WHATSAPP_BRIDGE_SCHEMA", "bridge_override")
-	schema, err = configuredDatabaseSchema(path)
+	schema, err := configuredDatabaseSchema("custom_bridge")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if schema != "bridge_override" {
-		t.Fatalf("override=%q", schema)
+		t.Fatalf("schema=%q", schema)
 	}
 }

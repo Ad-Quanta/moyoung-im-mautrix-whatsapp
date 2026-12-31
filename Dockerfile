@@ -18,4 +18,5 @@ COPY --from=builder /build/mautrix-whatsapp /usr/bin/mautrix-whatsapp
 VOLUME /data
 WORKDIR /data
 
-CMD ["/usr/bin/mautrix-whatsapp", "-config", "/data/config.yaml"]
+CMD ["/usr/bin/mautrix-whatsapp"]
+
